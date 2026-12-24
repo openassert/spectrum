@@ -6,7 +6,7 @@ import { reportError, SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { FixtureStore, parameterNames } from './fixtures.ts';
 import type { Fixture, Invoke } from './fixtures.ts';
-import { applyModifier, fixturePool, timeoutOf } from './registry.ts';
+import { applyModifier, fixturePool, tagsOf, timeoutOf, titlesOf } from './registry.ts';
 import type { FileSuite, Hook, Suite, Test } from './registry.ts';
 import { TestInfo } from './test-info.ts';
 
@@ -167,15 +167,16 @@ export class UnitRunner {
     let budget: Budget | undefined;
     const info = new TestInfo({
       title: test.title,
-      titlePath: [this.file.path, ...chain.map(({ title }) => title).filter(Boolean), test.title],
+      titlePath: [this.file.path, ...titlesOf(test)],
       file: this.file.path,
       line: test.line,
-      tags: [...chain.flatMap(({ tags }) => tags), ...test.tags],
+      tags: tagsOf(test),
       annotations: [...chain.flatMap(({ annotations }) => annotations), ...test.annotations],
       retry: this.retry,
       slot: slot.index,
       timeout: timeoutOf(test.suite, config),
       outputRoot: this.outputRoot,
+      project: { name: '', retries: config.retries, timeout: config.timeout, use: config.use },
       expectedStatus: test.expectFailure ? 'failed' : 'passed',
       onTimeoutChange: timeout => budget?.set(timeout)
     });

@@ -22,7 +22,7 @@ your backend and not by the machine that runs the tests.
 
 - One Rust process compiles the TypeScript, schedules all tests in one queue, and reports.
 - A few Node processes run the tests. Each has many *slots*, and each slot runs one test at a time.
-- Each slot has its own copy of your modules, globals and worker fixtures. After a failure the slot starts fresh.
+- Each slot has its own copy of your modules, globals, `process.env` and worker fixtures. After a failure the slot starts fresh.
 
 ## Install
 
@@ -76,6 +76,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `exclusive` | | Matching tests run alone in a separate process, for CPU-heavy work |
 | `backoff` | on for 429 and 503 | Lower the concurrency while the backend is overloaded |
 | `use` | | Fixture options for every test |
+| `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
 | `globalSetup`, `globalTeardown` | | Files that run before and after all tests, see below |
 | `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
 | `alias` | | Replace import specifiers |
@@ -121,7 +122,7 @@ There are no browser fixtures, projects, custom reporters or traces.
 
 Concurrent tests share a process, so these are shared too:
 
-- `process.env`, the working directory, and changes to built-in prototypes
+- The working directory and changes to built-in prototypes
 - State inside packages from `node_modules`
 - The CPU: a test that computes for a second delays its neighbours. Mark such tests as `exclusive`.
 

@@ -103,6 +103,8 @@ pub struct Config {
     /// Fixture options applied to every test, like `test.use()`.
     #[serde(rename = "use")]
     pub use_options: serde_json::Map<String, Value>,
+    /// Modules that every process imports once, before its first spec file.
+    pub preload: Vec<PathBuf>,
     /// File that runs before any spec file is loaded.
     pub global_setup: Option<PathBuf>,
     /// File that runs after the last test.
@@ -134,6 +136,7 @@ impl Default for Config {
             include: vec![],
             shared: vec![],
             use_options: serde_json::Map::new(),
+            preload: vec![],
             global_setup: None,
             global_teardown: None,
             output_dir: "test-results".into(),
@@ -179,11 +182,12 @@ impl Config {
         config.backoff.min = config.backoff.min.clamp(1, config.concurrency);
         config.test_dir = std::fs::canonicalize(root.join(&config.test_dir))
             .with_context(|| format!("testDir {} does not exist", config.test_dir.display()))?;
-        for (name, file) in [("globalSetup", &mut config.global_setup), ("globalTeardown", &mut config.global_teardown)] {
-            if let Some(path) = file {
-                *path = std::fs::canonicalize(root.join(&*path))
-                    .with_context(|| format!("{name} {} does not exist", path.display()))?;
-            }
+        let setup = config.global_setup.iter_mut().map(|path| ("globalSetup", path));
+        let teardown = config.global_teardown.iter_mut().map(|path| ("globalTeardown", path));
+        let preload = config.preload.iter_mut().map(|path| ("preload", path));
+        for (name, path) in setup.chain(teardown).chain(preload) {
+            *path = std::fs::canonicalize(root.join(&*path))
+                .with_context(|| format!("{name} {} does not exist", path.display()))?;
         }
         config.output_dir = root.join(&config.output_dir);
         Ok((root, config))

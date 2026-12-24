@@ -335,7 +335,7 @@ export class RequestContext {
     scope?.requests.set(key, { label, startedAt: performance.now(), cancel: reason => controller.abort(reason) });
     const timeout = options.timeout ?? this.options.timeout ?? DEFAULT_TIMEOUT;
     const deadline = new Deadline(timeout, () => {
-      const error = new Error(`${label} did not finish within ${timeout}ms`);
+      const error = new Error(`${label}: Timeout ${timeout}ms exceeded`);
       error.name = 'TimeoutError';
       controller.abort(error);
     });

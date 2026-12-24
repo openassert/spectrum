@@ -63,6 +63,55 @@ test('modules listed as shared exist once per process', async t => {
   assert.equal(code, 0, output);
 });
 
+test('every test has its own environment variables', async t => {
+  const root = project(t, {
+    'a.spec.ts': `
+      import { execFileSync } from 'node:child_process';
+      import { test, expect } from 'spectrum';
+      ${sleep}
+      for (let index = 0; index < 40; index += 1) {
+        test('test ' + index, async () => {
+          expect(process.env.TARGET).toBe('default');
+          expect('REMOVED' in process.env).toBe(true);
+          expect(process.env.TEST_WORKER_INDEX).toBeDefined();
+          process.env.TARGET = 'backend-' + index;
+          delete process.env.REMOVED;
+          await sleep(Math.random() * 30);
+          expect({ ...process.env }).toMatchObject({ TARGET: 'backend-' + index });
+          expect(Object.keys(process.env)).not.toContain('REMOVED');
+          expect(process.env.REMOVED).toBeUndefined();
+          if (index < 3) {
+            expect(execFileSync(process.execPath, ['-p', 'process.env.TARGET'], { encoding: 'utf8' })).toBe('backend-' + index + '\\n');
+          }
+          process.env.TARGET = 'default';
+          process.env.REMOVED = 'x';
+        });
+      }`
+  }, { concurrency: 20 });
+  const { code, output } = await run(root, [], { env: { TARGET: 'default', REMOVED: 'x' } });
+  assert.equal(code, 0, output);
+});
+
+test('preloaded modules run once per process, and slots start from what they set', async t => {
+  const root = project(t, {
+    'setup/env.ts': `process.env.LOADED = String(Number(process.env.LOADED ?? 0) + 1); (globalThis as any).ready = true;`,
+    'a.spec.ts': `
+      import { test, expect } from 'spectrum';
+      if (process.env.LOADED !== '1') throw new Error('not preloaded');
+      const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      for (let index = 0; index < 6; index += 1) {
+        test('test ' + index, async () => {
+          expect([process.env.LOADED, (globalThis as any).ready]).toEqual(['1', true]);
+          process.env.LOADED = 'changed'; (globalThis as any).ready = false;
+          await sleep(20);
+          process.env.LOADED = '1'; (globalThis as any).ready = true;
+        });
+      }`
+  }, { concurrency: 3, preload: ['setup/env.ts'] });
+  const { code, output } = await run(root);
+  assert.equal(code, 0, output);
+});
+
 test('a failed test leaves no state behind for the next one', async t => {
   const root = project(t, {
     'a.spec.ts': `

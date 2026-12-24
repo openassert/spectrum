@@ -2,11 +2,16 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
+import { SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 
 export interface Annotation { type: string; description?: string }
 export interface Attachment { name: string; contentType: string; path?: string; body?: Buffer }
+export type ModifierKind = 'skip' | 'fixme' | 'fail' | 'slow';
 export type TestStatus = 'passed' | 'failed' | 'timedOut' | 'skipped';
+
+/** The one implicit project, for code that was written for Playwright. */
+export interface Project { name: string; retries: number; timeout: number; use: Record<string, unknown> }
 
 interface Setup {
   title: string;
@@ -19,6 +24,7 @@ interface Setup {
   slot: number;
   timeout: number;
   outputRoot: string;
+  project: Project;
   expectedStatus: TestStatus;
   onTimeoutChange: (timeout: number) => void;
 }
@@ -34,11 +40,14 @@ export class TestInfo {
   readonly attachments: Attachment[] = [];
   readonly errors: ReportedError[] = [];
   readonly retry: number;
+  /** Tests are never repeated, so this is always the first round. */
+  readonly repeatEachIndex = 0;
   /** The slot, which plays the part of a worker process. */
   readonly parallelIndex: number;
   readonly workerIndex: number;
   readonly testId: string;
   readonly outputDir: string;
+  readonly project: Project;
   expectedStatus: TestStatus;
   status: TestStatus | undefined;
   duration = 0;
@@ -55,6 +64,7 @@ export class TestInfo {
     this.retry = setup.retry;
     this.parallelIndex = setup.slot;
     this.workerIndex = setup.slot;
+    this.project = setup.project;
     this.timeout = setup.timeout;
     this.expectedStatus = setup.expectedStatus;
     this.onTimeoutChange = setup.onTimeoutChange;
@@ -70,6 +80,38 @@ export class TestInfo {
   setTimeout(timeout: number): void {
     this.timeout = timeout;
     this.onTimeoutChange(timeout);
+  }
+
+  /** Changes this test when the condition holds. Skipping stops it at once. */
+  modify(kind: ModifierKind, condition: unknown, description?: string): void {
+    if (!condition) {
+      return;
+    }
+    this.annotations.push({ type: kind, description });
+    if (kind === 'fail') {
+      this.expectedStatus = 'failed';
+    } else if (kind === 'slow') {
+      this.setTimeout(this.timeout * 3);
+    } else {
+      this.expectedStatus = 'skipped';
+      throw new SkipError(description ?? 'Skipped');
+    }
+  }
+
+  skip(condition: unknown = true, description?: string): void {
+    this.modify('skip', condition, description);
+  }
+
+  fixme(condition: unknown = true, description?: string): void {
+    this.modify('fixme', condition, description);
+  }
+
+  fail(condition: unknown = true, description?: string): void {
+    this.modify('fail', condition, description);
+  }
+
+  slow(condition: unknown = true, description?: string): void {
+    this.modify('slow', condition, description);
   }
 
   outputPath(...segments: string[]): string {

@@ -87,6 +87,28 @@ test('modifiers, details and selection', async t => {
   assert.match(listed.output, /5 tests in 1 files/);
 });
 
+test('test info can skip, and knows tags from titles', async t => {
+  const root = project(t, {
+    'a.spec.ts': `
+      import { test, expect } from 'spectrum';
+      test('info skip', ({}, info) => { info.skip(false); info.skip(true, 'why'); throw new Error('unreachable'); });
+      test('info fail', ({}, info) => { info.fail(); throw new Error('known'); });
+      test('info slow', ({}, info) => { const { timeout } = info; info.slow(); expect(info.timeout).toBe(timeout * 3); });
+      test.describe('group, tags:@glued @spaced', { tag: '@declared' }, () => {
+        test('tags', ({}, info) => {
+          expect(info.tags).toEqual(['@declared', '@glued', '@spaced']);
+          expect(info.project).toMatchObject({ retries: 0 });
+        });
+      });`
+  });
+  const { code, outcome, output } = await run(root);
+  assert.equal(code, 0, output);
+  assert.equal(outcome['info skip'], 'skipped');
+  // A tag counts for --grep as it is written, so an anchored pattern does not find a glued one.
+  assert.match((await run(root, ['--list', '-g', '(^|\\s)@glued(\\s|$)'])).output, /^0 tests/m);
+  assert.match((await run(root, ['--list', '-g', '(^|\\s)@declared(\\s|$)'])).output, /^1 tests/m);
+});
+
 test('assertions', async t => {
   const root = project(t, {
     'a.spec.ts': `

@@ -81,7 +81,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         .cloned()
         .collect();
     let included = discover::find(&root, &config.include)?;
-    let graph = compiler.graph(&[files.as_slice(), &global_files, &included].concat());
+    let graph = compiler.graph(&[files.as_slice(), &global_files, &included, &config.preload].concat());
     if !graph.errors.is_empty() {
         for error in &graph.errors {
             eprintln!("{error}\n");

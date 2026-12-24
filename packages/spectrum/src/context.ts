@@ -19,6 +19,7 @@ export interface Config {
   backoff: { enabled: boolean; statuses: number[] };
   use: Record<string, unknown>;
   outputDir: string;
+  preload: string[];
   globalSetup: string | null;
   globalTeardown: string | null;
 }
@@ -29,6 +30,8 @@ export interface Slot {
   /** Grows whenever the slot starts over with fresh state. */
   generation: number;
   globals: Map<string, unknown>;
+  /** Environment variables this slot changed. `undefined` stands for a removed one. */
+  environment: Map<string, string | undefined>;
   files: Map<string, Promise<FileSuite>>;
   matchers: Map<string, unknown>;
   workerFixtures: FixtureStore;
@@ -68,6 +71,62 @@ export function currentTest(caller: string): RunningTest {
     throw new Error(`${caller} can only be used while a test is running`);
   }
   return test;
+}
+
+/**
+ * Gives every slot its own view of `process.env`. Code often switches a test to another backend by
+ * setting a variable, and concurrent tests must not follow it there.
+ */
+export function isolateEnvironment(): void {
+  const outside = process.env;
+  const changes = () => currentScope()?.slot.environment;
+  process.env = new Proxy(outside, {
+    get(target, name) {
+      const own = changes();
+      return typeof name === 'string' && own?.has(name) ? own.get(name) : Reflect.get(target, name);
+    },
+    set(target, name, value) {
+      const own = changes();
+      if (own && typeof name === 'string') {
+        own.set(name, String(value));
+        return true;
+      }
+      return Reflect.set(target, name, value);
+    },
+    deleteProperty(target, name) {
+      const own = changes();
+      if (own && typeof name === 'string') {
+        own.set(name, undefined);
+        return true;
+      }
+      return Reflect.deleteProperty(target, name);
+    },
+    has(target, name) {
+      const own = changes();
+      return typeof name === 'string' && own?.has(name) ? own.get(name) !== undefined : Reflect.has(target, name);
+    },
+    ownKeys(target) {
+      const own = changes();
+      const names = Reflect.ownKeys(target).filter(name => !own?.has(name as string));
+      return own ? [...names, ...[...own].filter(([, value]) => value !== undefined).map(([name]) => name)] : names;
+    },
+    getOwnPropertyDescriptor(target, name) {
+      const own = changes();
+      if (typeof name !== 'string' || !own?.has(name)) {
+        return Reflect.getOwnPropertyDescriptor(target, name);
+      }
+      const value = own.get(name);
+      return value === undefined ? undefined : { value, writable: true, enumerable: true, configurable: true };
+    },
+    defineProperty(target, name, descriptor) {
+      const own = changes();
+      if (own && typeof name === 'string') {
+        own.set(name, String(descriptor.value));
+        return true;
+      }
+      return Reflect.defineProperty(target, name, descriptor);
+    }
+  });
 }
 
 /**

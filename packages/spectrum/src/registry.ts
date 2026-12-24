@@ -1,17 +1,16 @@
 // The `test` API: what spec files call while they load, and modifiers they call while they run.
 import { currentScope, currentTest } from './context.ts';
 import type { Config } from './context.ts';
-import { originalPosition, SkipError } from './errors.ts';
+import { originalPosition } from './errors.ts';
 import { expect } from './expect.ts';
 import { extendPool } from './fixtures.ts';
 import type { FixtureDefinitions, FixturePool } from './fixtures.ts';
 import { builtinFixtures } from './builtin-fixtures.ts';
-import type { Annotation } from './test-info.ts';
+import type { Annotation, ModifierKind } from './test-info.ts';
 import type { TestType } from './types.ts';
 
 type Callback = (...args: any[]) => unknown;
 type HookKind = 'beforeAll' | 'afterAll' | 'beforeEach' | 'afterEach';
-type ModifierKind = 'skip' | 'fixme' | 'fail' | 'slow';
 type Mode = 'default' | 'parallel' | 'serial';
 
 export interface Details { tag?: string | string[]; annotation?: Annotation | Annotation[] }
@@ -237,19 +236,7 @@ function createTest(layers: Layers): TestType<any, any> {
 }
 
 export function applyModifier(kind: ModifierKind, condition: unknown, description?: string): void {
-  if (!condition) {
-    return;
-  }
-  const { info } = currentTest(`test.${kind}()`);
-  info.annotations.push({ type: kind, description });
-  if (kind === 'fail') {
-    info.expectedStatus = 'failed';
-  } else if (kind === 'slow') {
-    info.setTimeout(info.timeout * 3);
-  } else {
-    info.expectedStatus = 'skipped';
-    throw new SkipError(description ?? 'Skipped');
-  }
+  currentTest(`test.${kind}()`).info.modify(kind, condition, description);
 }
 
 export const test = createTest([builtinFixtures]);
@@ -311,6 +298,15 @@ export function timeoutOf(suite: Suite, config: Config): number {
   return last(suite.chain.map(({ timeout }) => timeout)) ?? config.timeout;
 }
 
+export const titlesOf = ({ suite, title }: Test): string[] => [...suite.chain.map(each => each.title).filter(Boolean), title];
+
+const declaredTags = ({ suite, tags }: Test): string[] => [...suite.chain.flatMap(each => each.tags), ...tags];
+
+/** Tags from details and from titles. */
+export const tagsOf = (test: Test): string[] => [
+  ...new Set([...declaredTags(test), ...titlesOf(test).flatMap(title => title.match(/@\S+/g) ?? [])])
+];
+
 export function collect(file: FileSuite, relativePath: string, config: Config): CollectedTest[] {
   const only = file.tests.some(test => test.only || test.suite.chain.some(suite => suite.only));
   const include = config.grep ? new RegExp(config.grep) : undefined;
@@ -321,15 +317,14 @@ export function collect(file: FileSuite, relativePath: string, config: Config): 
 
   return file.tests.map(test => {
     const { chain } = test.suite;
-    const titles = [...chain.map(({ title }) => title).filter(Boolean), test.title];
-    const tags = [...new Set([
-      ...chain.flatMap(suite => suite.tags), ...test.tags, ...titles.flatMap(title => title.match(/@[\S]+/g) ?? [])
-    ])];
+    const titles = titlesOf(test);
+    const tags = tagsOf(test);
     const group = groupSuite(test.suite);
     if (group && !groups.includes(group)) {
       groups.push(group);
     }
-    const text = [relativePath, ...titles, ...tags].join(' ');
+    // Tags in titles are matched as they are written there. A pattern may depend on what surrounds them.
+    const text = [relativePath, ...titles, ...declaredTags(test)].join(' ');
     const collected: CollectedTest = {
       ordinal: test.ordinal,
       titles,

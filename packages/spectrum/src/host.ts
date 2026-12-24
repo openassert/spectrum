@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { connectToParent } from './connection.ts';
 import type { Connection } from './connection.ts';
 import { longestBlock, startClock } from './clock.ts';
-import { currentScope, isolateGlobals, runInScope, Scope } from './context.ts';
+import { currentScope, isolateEnvironment, isolateGlobals, runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { configureErrors, reportError } from './errors.ts';
 import type { CompiledModule } from './errors.ts';
@@ -35,24 +35,34 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
   }
 }
 
+/** Everything a new worker process would start without. */
+function freshState(index: number): Omit<Slot, 'index' | 'generation'> {
+  return {
+    globals: new Map(),
+    // The names Playwright uses. Suites read them to tell a worker from the process that lists tests.
+    environment: new Map([['TEST_WORKER_INDEX', String(index)], ['TEST_PARALLEL_INDEX', String(index)]]),
+    files: new Map(),
+    matchers: new Map(),
+    workerFixtures: new FixtureStore()
+  };
+}
+
 class Host {
   private readonly manifest: Manifest;
   private readonly config: Config;
   private readonly slots: Slot[];
   private connection!: Connection;
+  private preloaded?: Promise<void>;
 
   constructor(manifest: Manifest) {
     this.manifest = manifest;
     this.config = manifest.config;
-    this.slots = Array.from({ length: Number(process.env.SPECTRUM_SLOTS) }, (_, index) => ({
-      index: Number(process.env.SPECTRUM_HOST) * 1000 + index,
-      generation: 0,
-      globals: new Map(),
-      files: new Map(),
-      matchers: new Map(),
-      workerFixtures: new FixtureStore()
-    }));
+    this.slots = Array.from({ length: Number(process.env.SPECTRUM_SLOTS) }, (_, position) => {
+      const index = Number(process.env.SPECTRUM_HOST) * 1000 + position;
+      return { index, generation: 0, ...freshState(index) };
+    });
     isolateGlobals(manifest.globals);
+    isolateEnvironment();
     const { backoff } = this.config;
     configureRequests(backoff.enabled ? backoff.statuses : [], () => this.send({ t: 'pushback' }));
   }
@@ -123,14 +133,25 @@ class Host {
     let loading = slot.files.get(path);
     if (!loading) {
       const file = new FileSuite(path, wantLines);
-      loading = runInScope(new Scope(slot, 'spec file', file), async () => {
+      const scope = new Scope(slot, 'spec file', file);
+      loading = this.preload().then(() => runInScope(scope, async () => {
         await import(`${pathToFileURL(path).href}?spectrum=${slot.index}.${slot.generation}`);
         file.loaded = true;
         return file;
-      });
+      }));
       slot.files.set(path, loading);
     }
     return loading;
+  }
+
+  /** Runs outside of all slots, so every slot starts from the variables and globals that are set here. */
+  private preload(): Promise<void> {
+    this.preloaded ??= (async () => {
+      for (const path of this.config.preload) {
+        await import(pathToFileURL(path).href);
+      }
+    })();
+    return this.preloaded;
   }
 
   private async load({ file, path, slot }: Load): Promise<void> {
@@ -175,11 +196,8 @@ class Host {
   /** After a failure nothing is known about the state left behind, so the slot starts over. */
   private async reset(slot: Slot): Promise<void> {
     await this.stopFixtures(slot);
+    Object.assign(slot, freshState(slot.index));
     slot.generation += 1;
-    slot.globals = new Map();
-    slot.files = new Map();
-    slot.matchers = new Map();
-    slot.workerFixtures = new FixtureStore();
   }
 
   private async stopFixtures(slot: Slot): Promise<void> {
