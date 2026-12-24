@@ -212,10 +212,6 @@ impl Scheduler {
         self.hosts.iter().filter(|host| host.lane == lane).count()
     }
 
-    pub fn slots(&self, host: usize) -> usize {
-        self.hosts[host].slots.len()
-    }
-
     /// Holds work back until `host_ready`.
     pub fn host_starting(&mut self, host: usize) {
         self.hosts[host].alive = false;

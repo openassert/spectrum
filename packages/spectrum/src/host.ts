@@ -184,7 +184,7 @@ class Host {
     } catch (error) {
       healthy = false;
       slot.test = undefined;
-      const attempt = { status: 'failed', ok: false, duration: 0, errors: [reportError(error)] };
+      const attempt = { status: 'failed', ok: false, startedAt: Date.now(), duration: 0, errors: [reportError(error)] };
       this.send({ t: 'result', run, ordinal: tests[0], attempt });
     }
     if (!healthy) {

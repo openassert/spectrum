@@ -200,7 +200,7 @@ impl Config {
     /// One process handles many waiting tests, so processes follow CPU cores rather than tests.
     pub fn process_count(&self, tests: usize) -> usize {
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
-        let wanted = self.processes.unwrap_or_else(|| self.concurrency.div_ceil(32).min(cores));
+        let wanted = self.processes.unwrap_or_else(|| self.concurrency.div_ceil(24).min(cores));
         wanted.min(self.concurrency).min(tests.max(1))
     }
 }

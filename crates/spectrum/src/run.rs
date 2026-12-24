@@ -89,7 +89,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         bail!("{} file{} could not be compiled", graph.errors.len(), if graph.errors.len() == 1 { "" } else { "s" });
     }
 
-    let work = root.join(".spectrum");
+    let work = cache_dir(&root);
     std::fs::create_dir_all(&work)?;
     let manifest = work.join(format!("manifest-{}.json", std::process::id()));
     let _cleanup = RemoveOnDrop(manifest.clone());
@@ -219,7 +219,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    /// Loads every spec file somewhere. The slot that loads a file is later preferred to run it.
+    /// Loads every spec file once.
     fn collect(&mut self) -> Result<()> {
         self.start_hosts()?;
         let hosts = self.hosts.len();
@@ -234,11 +234,11 @@ impl Runner<'_> {
             match self.events.recv_timeout(TICK) {
                 Ok(Event::Connected { host, epoch, stream }) if self.hosts.is_current(host, epoch) => {
                     self.hosts.connected(host, stream);
-                    let slots = self.slots(host);
+                    // One slot loads everything, so that shared imports are evaluated only once.
+                    // Other slots load what they need while the first tests already run.
                     for file in (host..self.paths.len()).step_by(hosts) {
-                        let slot = file / hosts % slots;
-                        self.hosts.send(host, &Command::Load { file, path: &self.paths[file], slot });
-                        self.scheduler.mark_loaded(host, slot, file);
+                        self.hosts.send(host, &Command::Load { file, path: &self.paths[file], slot: 0 });
+                        self.scheduler.mark_loaded(host, 0, file);
                     }
                 }
                 Ok(Event::Message { host, message, .. }) => {
@@ -291,10 +291,6 @@ impl Runner<'_> {
             }
         }
         Ok(())
-    }
-
-    fn slots(&self, host: usize) -> usize {
-        self.scheduler.slots(host)
     }
 
     fn execute(&mut self, history: &History) -> Result<()> {
@@ -491,6 +487,7 @@ impl Runner<'_> {
                 let attempt = Attempt {
                     status: Status::Failed,
                     ok: false,
+                    started_at: 0.0,
                     duration: 0.0,
                     errors: vec![TestError { message, ..TestError::default() }],
                     output: String::new(),
@@ -594,6 +591,12 @@ impl Runner<'_> {
         }
         Ok(i32::from(totals.failed > 0 || !self.errors.is_empty()))
     }
+}
+
+/// Projects already ignore `node_modules`, so nothing new shows up in their version control.
+pub fn cache_dir(root: &Path) -> PathBuf {
+    let modules = root.join("node_modules");
+    if modules.is_dir() { modules.join(".cache/spectrum") } else { root.join(".spectrum") }
 }
 
 /// The JavaScript half of the runner: from the project's installation, or next to a dev build.

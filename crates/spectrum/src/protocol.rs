@@ -62,6 +62,9 @@ pub struct Attempt {
     pub status: Status,
     /// False when `test.fail()` expected a failure and the test passed, and for real failures.
     pub ok: bool,
+    /// Milliseconds since the epoch.
+    #[serde(default)]
+    pub started_at: f64,
     pub duration: f64,
     #[serde(default)]
     pub errors: Vec<TestError>,

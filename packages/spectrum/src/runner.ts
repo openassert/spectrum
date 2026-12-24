@@ -15,6 +15,8 @@ export interface Step { title: string; duration: number; error?: string; steps: 
 export interface Attempt {
   status: 'passed' | 'failed' | 'timedOut' | 'skipped';
   ok: boolean;
+  /** Milliseconds since the epoch. */
+  startedAt: number;
   duration: number;
   errors: ReportedError[];
   output: string;
@@ -185,6 +187,7 @@ export class UnitRunner {
     const fixtures = new FixtureStore(slot.workerFixtures);
     const reached: Suite[] = [];
     const startedAt = performance.now();
+    const startDate = Date.now();
     let status = 'passed' as Attempt['status'];
     const failed = (error: unknown) => {
       if (error instanceof SkipError) {
@@ -263,6 +266,7 @@ export class UnitRunner {
     const attempt: Attempt = {
       status,
       ok,
+      startedAt: startDate,
       duration: performance.now() - startedAt,
       errors: ok ? [] : info.errors,
       output: running.output,

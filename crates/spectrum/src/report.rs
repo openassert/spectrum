@@ -10,6 +10,7 @@ use std::{
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::run::cache_dir;
 use crate::protocol::{Attempt, HostStats, Status, TestCase, TestError};
 
 #[derive(Debug)]
@@ -225,8 +226,35 @@ impl Reporter {
                 stats.max_block_ms / 1000.0,
             );
         }
+        if let Some((seconds, names)) = tail(tests, stats) {
+            details += &format!("\nFewer than half of the slots were busy for the last {seconds:.1}s, which were spent on:");
+            for name in names {
+                details += &format!("\n  {name}");
+            }
+        }
         println!("{}", self.paint("2", &details));
     }
+}
+
+/// The end of the run in which a few long tests kept it open, if that is worth mentioning.
+fn tail(tests: &[Test], stats: &Stats) -> Option<(f64, Vec<String>)> {
+    let mut runs: Vec<(f64, f64, &Test)> = tests
+        .iter()
+        .flat_map(|test| test.attempts.iter().map(move |attempt| (attempt, test)))
+        .filter(|(attempt, _)| attempt.started_at > 0.0)
+        .map(|(attempt, test)| (attempt.started_at, attempt.started_at + attempt.duration, test))
+        .collect();
+    runs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    // Going back from the end, more and more tests are still running.
+    let half = stats.peak_concurrency / 2;
+    let (first, last) = (runs.iter().map(|run| run.0).min_by(f64::total_cmp)?, runs.first()?.1);
+    let from = runs.get(half)?.1;
+    let seconds = (last - from) / 1000.0;
+    if stats.peak_concurrency < 8 || seconds < 3.0 || last - from < (last - first) * 0.2 {
+        return None;
+    }
+    let names = runs.iter().take(3).map(|(start, end, test)| format!("{:.1}s {}", (end - start) / 1000.0, test.name)).collect();
+    Some((seconds, names))
 }
 
 fn indent(text: &str, width: usize) {
@@ -278,28 +306,39 @@ pub fn write_json(
     Ok(())
 }
 
-/// Durations of earlier runs. Losing this file only costs scheduling quality.
+const REMEMBERED_RUNS: usize = 5;
+
+/// Durations of the last few runs. Losing this file only costs scheduling quality.
 pub struct History {
     path: PathBuf,
-    durations: BTreeMap<String, u64>,
+    durations: BTreeMap<String, Vec<u64>>,
 }
 
 impl History {
     pub fn load(root: &Path) -> Self {
-        let path = root.join(".spectrum/durations.json");
+        let path = cache_dir(root).join("durations.json");
         let durations =
             std::fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
         Self { path, durations }
     }
 
+    /// The longest of them. The same test may be quick on one backend and slow on another, and
+    /// starting it too early costs nothing, while starting it too late prolongs the run.
     pub fn get(&self, name: &str) -> Option<u64> {
-        self.durations.get(name).copied()
+        self.durations.get(name)?.iter().max().copied()
+    }
+
+    fn remember(&mut self, name: &str, duration: u64) {
+        let durations = self.durations.entry(name.to_string()).or_default();
+        durations.push(duration);
+        let excess = durations.len().saturating_sub(REMEMBERED_RUNS);
+        durations.drain(..excess);
     }
 
     pub fn save(mut self, tests: &[Test]) {
         for test in tests {
             if let Some(attempt) = test.attempts.iter().rfind(|a| a.status == Status::Passed) {
-                self.durations.insert(test.name.clone(), attempt.duration.round() as u64);
+                self.remember(&test.name, attempt.duration.round() as u64);
             }
         }
         let saved = std::fs::create_dir_all(self.path.parent().expect("path has a parent"))
@@ -307,5 +346,21 @@ impl History {
         if let Err(error) = saved {
             eprintln!("spectrum: could not remember test durations: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quick_run_does_not_hide_that_a_test_can_be_slow() {
+        let mut history = History { path: PathBuf::new(), durations: BTreeMap::new() };
+        assert_eq!(history.get("test"), None);
+        history.remember("test", 121_000);
+        history.remember("test", 600);
+        assert_eq!(history.get("test"), Some(121_000));
+        (0..REMEMBERED_RUNS).for_each(|_| history.remember("test", 700));
+        assert_eq!(history.get("test"), Some(700), "it has been quick for long enough");
     }
 }

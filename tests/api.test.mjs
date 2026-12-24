@@ -109,6 +109,18 @@ test('test info can skip, and knows tags from titles', async t => {
   assert.match((await run(root, ['--list', '-g', '(^|\\s)@declared(\\s|$)'])).output, /^1 tests/m);
 });
 
+test('the summary names tests that kept the run open', async t => {
+  const root = project(t, {
+    'a.spec.ts': `
+      import { test } from 'spectrum';
+      const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      test('very long', () => sleep(3600));
+      for (let index = 0; index < 20; index += 1) test('short ' + index, () => sleep(50));`
+  }, { concurrency: 10 });
+  const { output } = await run(root);
+  assert.match(output, /Fewer than half of the slots were busy for the last 3\.\ds, which were spent on:\n\s+3\.6s a\.spec\.ts › very long/);
+});
+
 test('assertions', async t => {
   const root = project(t, {
     'a.spec.ts': `

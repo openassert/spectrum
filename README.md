@@ -68,7 +68,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 |---|---|---|
 | `testDir`, `testMatch` | `.`, `**/*.{spec,test}.{ts,mts,js,mjs}` | Where the specs are |
 | `concurrency` | 64 | Tests running at once, over all processes |
-| `processes` | one per 32 tests, at most one per core | Node processes |
+| `processes` | one per 24 tests, at most one per core | Node processes |
 | `timeout`, `expectTimeout` | 30000, 5000 | Milliseconds for a test and for `expect.poll` |
 | `retries` | 0 | Extra attempts for a failed test |
 | `grep`, `grepInvert` | | Filter by file, title and tags |
@@ -105,6 +105,11 @@ export default async function setup(config: GlobalConfig) {
 - When the setup fails, no test and no teardown runs, and the exit code is 2.
 - A file without a default function is treated as a plain script. It is finished when it has nothing left to wait for.
 - `--list` does not run the setup.
+
+## Choosing the concurrency
+
+More is not always faster, because a busy backend answers more slowly. Try a few values and keep the fastest one. Put all
+tests into one run rather than several: a few long tests keep every separate run open, and the summary names them.
 
 ## Coming from Playwright
 
