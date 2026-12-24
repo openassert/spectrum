@@ -1,0 +1,36 @@
+{
+  "name": "spectrum",
+  "version": "0.0.1",
+  "private": true,
+  "description": "A fast, concurrent API test runner",
+  "type": "module",
+  "bin": {
+    "spectrum": "./bin/spectrum.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "dist"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "expect": "^30.5.2",
+    "jest-matcher-utils": "^30.5.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.2"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

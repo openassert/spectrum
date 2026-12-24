@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import { backend, project, run } from './support.mjs';
+
+const head = `import { test, expect } from 'spectrum';\nimport { appendFileSync } from 'node:fs';\nconst sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));\n`;
+
+test('failures point at the TypeScript source', async t => {
+  const root = project(t, {
+    'src/helper.ts': `interface Unused { a: string }\n\nexport function check(value: number): void {\n  if (value > 1) {\n    throw new Error('too big', { cause: new Error('root cause') });\n  }\n}\n`,
+    'a.spec.ts': `${head}import { check } from './src/helper';\ntest('fails', () => {\n  check(2);\n});\n`
+  });
+  const { code, test: find } = await run(root);
+  assert.equal(code, 1);
+  const [error] = find('fails').attempts[0].errors;
+  assert.match(error.message, /too big\nCause: root cause[\s\S]*>\s+5 \|\s+throw new Error/);
+  assert.match(error.location, /^src\/helper\.ts:5:\d+\n\s+at a\.spec\.ts:6:/);
+  assert.equal(find('fails').line, 5);
+});
+
+test('a timeout names what was pending, still cleans up, and spares others', async t => {
+  const url = await backend(t, (request, response) => {
+    if (request.url === '/cleanup') {
+      response.end('ok');
+    }
+  });
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      const own = test.extend<{ asset: string }>({ asset: async ({ request }, use) => { await use('a'); await request.delete('${url}/cleanup'); appendFileSync('cleaned', 'x'); } });
+      own('hangs', async ({ request, asset }) => { await request.get('${url}/never'); });
+      test('neighbour', async () => { await sleep(100); });`
+  }, { timeout: 300 });
+  const { outcome, test: find, output } = await run(root);
+  assert.deepEqual(outcome, { hangs: 'failed', neighbour: 'passed' }, output);
+  const [attempt] = find('hangs').attempts;
+  assert.equal(attempt.status, 'timedOut');
+  assert.match(attempt.errors[0].message, /Test timeout of 300ms exceeded in the test body\n\s+waiting \d+ms for GET .*\/never/);
+  assert.equal(attempt.errors.length, 1);
+  assert.equal(readFileSync(join(root, 'cleaned'), 'utf8'), 'x');
+});
+
+test('retries turn a recovered failure into a flaky test', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('second try', async ({}, info) => { expect(info.retry).toBe(1); });
+      test('never', () => { throw new Error('no'); });
+      test.describe.serial('chain', () => {
+        test('one', () => { appendFileSync('order', '1'); });
+        test('two', ({}, info) => { appendFileSync('order', '2'); if (info.retry === 0) throw new Error('once'); });
+        test('three', () => { appendFileSync('order', '3'); });
+      });`
+  }, { retries: 1 });
+  const { outcome, report } = await run(root);
+  assert.deepEqual(outcome, {
+    'second try': 'flaky', never: 'failed', 'chain › one': 'passed', 'chain › two': 'flaky', 'chain › three': 'passed'
+  });
+  assert.equal(readFileSync(join(root, 'order'), 'utf8'), '12123');
+  assert.equal(report.tests.find(({ titles }) => titles[0] === 'never').attempts.length, 2);
+});
+
+test('stray errors fail the test that caused them, not its neighbours', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('stray throw', async () => { setTimeout(() => { throw new Error('from a timer'); }, 10); await sleep(100); });
+      test('stray rejection', async () => { Promise.reject(new Error('unhandled')); await sleep(100); });
+      test('exit', () => { process.exit(3); });
+      test('neighbour', async () => { await sleep(150); });`
+  });
+  const { outcome, test: find, output } = await run(root);
+  assert.deepEqual(outcome, { 'stray throw': 'failed', 'stray rejection': 'failed', exit: 'failed', neighbour: 'passed' }, output);
+  assert.match(find('stray throw').attempts[0].errors[0].message, /from a timer/);
+});
+
+test('a crashing test is found and the rest of the run survives', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('crash', async () => { await sleep(30); process.kill(process.pid, 'SIGKILL'); });
+      for (let i = 0; i < 20; i += 1) test('ok ' + i, async () => { await sleep(20); });`
+  }, { concurrency: 4 });
+  const { code, report, outcome, output } = await run(root);
+  assert.equal(code, 1, output);
+  assert.equal(outcome.crash, 'failed');
+  assert.equal(report.totals.passed, 20, output);
+  assert.equal(report.stats.crashes, 2);
+});
+
+test('an endless loop is stopped', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('loop', () => { for (;;) { /* never yields */ } });
+      test('ok', async () => { await sleep(10); });`
+  }, { hangTimeout: 1200 });
+  const { outcome, output } = await run(root);
+  assert.deepEqual(outcome, { loop: 'failed', ok: 'passed' }, output);
+});
+
+test('CPU work of one test does not time out others', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('busy', async () => { await sleep(50); const end = Date.now() + 900; while (Date.now() < end); });
+      test('waits', async () => { await sleep(300); });`
+  }, { timeout: 1200 });
+  const quick = await run(root);
+  assert.deepEqual(quick.outcome, { busy: 'passed', waits: 'passed' }, quick.output);
+  const strict = await run(root, ['--timeout', '600']);
+  assert.equal(strict.outcome.waits, 'passed', strict.output);
+});
+
+test('broken files are reported and nothing runs unnoticed', async t => {
+  const syntax = project(t, { 'a.spec.ts': `${head}test('x', () => {`, 'b.spec.ts': `${head}test('y', () => {});` });
+  const first = await run(syntax);
+  assert.equal(first.code, 2);
+  assert.match(first.output, /a\.spec\.ts/);
+  const load = project(t, { 'a.spec.ts': `${head}throw new Error('at load');`, 'b.spec.ts': `${head}test('y', () => {});` });
+  const second = await run(load);
+  assert.equal(second.code, 1);
+  assert.match(second.output, /a\.spec\.ts could not be loaded\n\s+at load/);
+  assert.deepEqual(second.outcome, { y: 'passed' });
+  const listed = await run(load, ['--list']);
+  assert.equal(listed.code, 1);
+  assert.match(listed.output, /1 tests in 2 files[\s\S]*a\.spec\.ts could not be loaded\n\s+at load/);
+  const shared = `${head}import './broken';\ntest('z', () => {});`;
+  const together = await run(project(t, { 'broken.ts': `throw new Error('one cause');`, 'a.spec.ts': shared, 'b.spec.ts': shared, 'c.spec.ts': shared }));
+  assert.equal(together.report.errors.length, 1);
+  assert.match(together.output, /a\.spec\.ts and 2 other files could not be loaded\n\s+one cause/);
+  const none = await run(load, ['--grep', 'nothing matches', 'b.spec']);
+  assert.equal(none.code, 1);
+});
+
+test('Ctrl-C lets running tests clean up', { skip: process.platform === 'win32' }, async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      const own = test.extend<{ asset: void }>({ asset: async ({}, use) => { appendFileSync('started', 'x'); await use(); appendFileSync('cleaned', 'x'); } });
+      for (let i = 0; i < 6; i += 1) own('t' + i, async ({ asset }) => { await sleep(400); });`
+  }, { concurrency: 2 });
+  const { code, report, output } = await run(root, [], {
+    onStart: async child => {
+      while (!existsSync(join(root, 'started')) && child.exitCode === null) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      // A terminal signals the whole group. The launcher passes SIGTERM on, which must behave the same.
+      child.kill('SIGTERM');
+    }
+  });
+  assert.equal(code, 130, output);
+  assert.equal(readFileSync(join(root, 'cleaned'), 'utf8'), 'xx');
+  assert.equal(report.totals.didNotRun, 4);
+});

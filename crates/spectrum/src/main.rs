@@ -1,0 +1,20 @@
+mod compile;
+mod config;
+mod discover;
+mod global;
+mod hosts;
+mod protocol;
+mod report;
+mod run;
+mod scheduler;
+
+use clap::Parser;
+
+fn main() {
+    let cli = config::Cli::parse();
+    let code = run::run(&cli).unwrap_or_else(|error| {
+        eprintln!("Error: {error:#}");
+        2
+    });
+    std::process::exit(code);
+}

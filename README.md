@@ -1,0 +1,162 @@
+# spectrum
+
+A fast, concurrent API test runner. The core is written in Rust, the tests are written in TypeScript.
+
+> **Prototype.** The runner works and is tested, but nothing is published yet and the API may change.
+
+```ts
+import { expect, test } from 'spectrum';
+
+test('creates an item', async ({ request }) => {
+  const response = await request.post('/items', { data: { name: 'first' } });
+  await expect(response).toBeOK();
+  expect(await response.json()).toMatchObject({ id: expect.any(String), name: 'first' });
+});
+```
+
+## Why
+
+API tests spend most of their time waiting for a backend. A runner that gives every concurrent test a process of its own
+pays for many idle processes. spectrum runs many tests in each process and keeps them apart, so concurrency is limited by
+your backend and not by the machine that runs the tests.
+
+- One Rust process compiles the TypeScript, schedules all tests in one queue, and reports.
+- A few Node processes run the tests. Each has many *slots*, and each slot runs one test at a time.
+- Each slot has its own copy of your modules, globals and worker fixtures. After a failure the slot starts fresh.
+
+## Install
+
+spectrum is an npm package with a prebuilt binary per platform, so users do not need Rust. Until it is published, build
+the packages from this repository. This needs Node 24, pnpm and Rust:
+
+```sh
+pnpm install
+pnpm build
+pnpm package
+```
+
+This writes two tarballs to `npm/`: `spectrum` and the binary for your platform. Install both with npm or pnpm, then run
+`npx spectrum` or `pnpm spectrum`.
+
+## Use
+
+```sh
+spectrum                      # run everything
+spectrum users orders         # only files whose path contains one of these
+spectrum --grep @smoke -j 120 # filter by title or tag, 120 tests at once
+spectrum --list               # show what would run
+spectrum --json report.json   # also write a report
+```
+
+Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 when interrupted.
+
+`spectrum.config.json` is optional:
+
+```json
+{
+  "testDir": "tests",
+  "concurrency": 120,
+  "retries": 1,
+  "timeout": 30000,
+  "use": { "baseURL": "http://localhost:3000" },
+  "limits": [{ "grep": "@shared-account", "max": 5 }],
+  "exclusive": "@cpu"
+}
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `testDir`, `testMatch` | `.`, `**/*.{spec,test}.{ts,mts,js,mjs}` | Where the specs are |
+| `concurrency` | 64 | Tests running at once, over all processes |
+| `processes` | one per 32 tests, at most one per core | Node processes |
+| `timeout`, `expectTimeout` | 30000, 5000 | Milliseconds for a test and for `expect.poll` |
+| `retries` | 0 | Extra attempts for a failed test |
+| `grep`, `grepInvert` | | Filter by file, title and tags |
+| `limits` | | Cap how many matching tests run at once |
+| `exclusive` | | Matching tests run alone in a separate process, for CPU-heavy work |
+| `backoff` | on for 429 and 503 | Lower the concurrency while the backend is overloaded |
+| `use` | | Fixture options for every test |
+| `globalSetup`, `globalTeardown` | | Files that run before and after all tests, see below |
+| `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
+| `alias` | | Replace import specifiers |
+| `shared` | | Project modules that all slots of a process share |
+| `outputDir` | `test-results` | Attachments of failed tests |
+| `hangTimeout` | 60000 | Replace a Node process that is silent for this long |
+
+## Global setup
+
+`globalSetup` runs once before any spec file is loaded, so specs can declare tests from data that it creates.
+
+```ts
+import type { GlobalConfig } from 'spectrum';
+
+export default async function setup(config: GlobalConfig) {
+  const server = await startServer();
+  process.env.SERVER_URL = server.url;
+  return () => server.close();
+}
+```
+
+- Tests see the environment variables that the setup changed.
+- The setup's process stays alive during the run, so a server it started keeps working.
+- After the tests, the returned function runs first and then `globalTeardown`. This also happens when tests fail or after
+  Ctrl-C.
+- When the setup fails, no test and no teardown runs, and the exit code is 2.
+- A file without a default function is treated as a plain script. It is finished when it has nothing left to wait for.
+- `--list` does not run the setup.
+
+## Coming from Playwright
+
+The API follows the parts of `@playwright/test` that API tests use: `test`, `describe`, hooks, `test.extend` with test and
+worker fixtures, `test.use`, `test.step`, `testInfo`, `request`, and `expect` with soft and polled assertions. An alias
+lets existing specs run without edits:
+
+```json
+{ "alias": { "@playwright/test": "spectrum" } }
+```
+
+There are no browser fixtures, projects, custom reporters or traces.
+
+## What is not isolated
+
+Concurrent tests share a process, so these are shared too:
+
+- `process.env`, the working directory, and changes to built-in prototypes
+- State inside packages from `node_modules`
+- The CPU: a test that computes for a second delays its neighbours. Mark such tests as `exclusive`.
+
+## Benchmark
+
+`pnpm bench` generates 831 spec files with 1,662 tests and runs the same files with both runners against a mock backend
+on the same machine. The tests send 13,435 requests and wait 2,294 seconds for the backend in total. "Ideal" is that wait
+divided by the concurrency, or the longest test if that takes longer.
+
+| Runner | Concurrency | Ideal | Wall time | CPU time | Peak memory |
+|---|---|---|---|---|---|
+| Playwright 1.61.1 | 60 | 38.2s | 49.6s | 178.2s | 7821 MB |
+| spectrum, first run | 60 | 38.2s | 40.9s | 8.2s | 427 MB |
+| spectrum, first run | 180 | 12.7s | 15.6s | 9.4s | 928 MB |
+| spectrum, known durations | 600 | 3.9s | 4.4s | 7.5s | 1410 MB |
+
+Playwright was not measured above 60, to avoid running this machine out of memory with 180 worker processes.
+
+Measured once per row on an Apple M5 with 10 cores and 16 GB. Memory is the sum over all processes and counts shared pages
+several times, which inflates the numbers of a runner with many processes. The first run does not know how long tests
+take. Later runs start the longest tests first.
+
+The mock backend never slows down. A real one does, so expect smaller gains there, and raise the concurrency step by step.
+
+## Develop
+
+```sh
+pnpm test       # Rust unit tests, then end-to-end tests, then real npm and pnpm installs
+pnpm typecheck
+pnpm bench
+```
+
+| Path | Content |
+|---|---|
+| `crates/spectrum` | Command line, compiler, scheduler, reports |
+| `packages/spectrum` | The npm package: test API, fixtures, assertions, HTTP client |
+| `tests` | End-to-end tests that run the real command |
+| `bench` | The benchmark above |

@@ -1,0 +1,106 @@
+//! Newline-delimited JSON exchanged with Node processes over a loopback socket.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Command<'a> {
+    /// Evaluate a spec file and report its tests.
+    Load { file: usize, path: &'a str, slot: usize },
+    /// Run tests of one file, in order, on one slot.
+    Run { run: u64, file: usize, path: &'a str, slot: usize, tests: &'a [usize], retry: u32, serial: bool },
+    /// Tear down slots and exit.
+    Exit,
+    /// Run the project's global setup.
+    Setup,
+    /// Run what the setup returned, then the project's global teardown.
+    Teardown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TestError {
+    pub message: String,
+    pub stack: String,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestCase {
+    /// Position in the file's registration order. Identifies the test in every slot.
+    pub ordinal: usize,
+    pub titles: Vec<String>,
+    pub tags: Vec<String>,
+    pub line: u32,
+    pub skip: bool,
+    pub only: bool,
+    /// Tests sharing a group run in order on one slot.
+    pub group: Option<usize>,
+    /// The group also stops at its first failure and retries as a whole.
+    pub serial: bool,
+    pub limits: Vec<usize>,
+    pub exclusive: bool,
+    pub retries: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Status {
+    Passed,
+    Failed,
+    TimedOut,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attempt {
+    pub status: Status,
+    /// False when `test.fail()` expected a failure and the test passed, and for real failures.
+    pub ok: bool,
+    pub duration: f64,
+    #[serde(default)]
+    pub errors: Vec<TestError>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub steps: Vec<Value>,
+    #[serde(default)]
+    pub annotations: Vec<Value>,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HostStats {
+    pub cpu_ms: f64,
+    pub rss_mb: f64,
+    pub max_block_ms: f64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Message {
+    Hello { token: String, host: usize, epoch: u64 },
+    Loaded { file: usize, tests: Vec<TestCase>, error: Option<TestError> },
+    Result { run: u64, ordinal: usize, attempt: Attempt },
+    Done { run: u64 },
+    /// The backend answered with an overload status.
+    Pushback,
+    /// An error that belongs to no test.
+    Stray { error: TestError },
+    Ping,
+    Bye { stats: HostStats },
+    /// The global setup or teardown ended.
+    Finished {
+        errors: Vec<TestError>,
+        #[serde(default)]
+        environment: BTreeMap<String, Option<String>>,
+    },
+}

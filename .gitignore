@@ -1,0 +1,10 @@
+/target
+dist
+/npm
+node_modules
+.spectrum
+test-results
+bench/generated
+bench/results
+*.log
+.DS_Store

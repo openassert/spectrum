@@ -1,0 +1,99 @@
+// Turns thrown values into reports that point at the original TypeScript.
+import { SourceMap } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { relative } from 'node:path';
+import { inspect } from 'node:util';
+
+export interface CompiledModule { path: string; map: string; shared: boolean }
+export interface ReportedError { message: string; stack: string; location: string | null }
+
+export class SkipError extends Error {}
+
+let modules = new Map<string, CompiledModule>();
+let root = '';
+let runtime = '';
+const maps = new Map<string, SourceMap | null>();
+
+export function configureErrors(options: { modules: Map<string, CompiledModule>; root: string }): void {
+  ({ modules, root } = options);
+  runtime = new URL('.', import.meta.url).href;
+}
+
+/** Parsed on first use only, since most runs have no failures. */
+function sourceMap(url: string): SourceMap | null {
+  let map = maps.get(url);
+  if (map === undefined) {
+    const json = modules.get(url)?.map;
+    map = json ? new SourceMap(JSON.parse(json)) : null;
+    maps.set(url, map);
+  }
+  return map;
+}
+
+interface Frame { path: string; line: number; column: number }
+
+export function originalPosition(url: string, line: number, column: number): Frame | undefined {
+  const module = modules.get(url);
+  const entry = sourceMap(url)?.findEntry(line - 1, column - 1);
+  if (!module || !entry || !('originalLine' in entry)) {
+    return undefined;
+  }
+  return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 };
+}
+
+const FRAME = /(file:\/\/[^\s?()]+)(?:\?[^:\s()]*)?:(\d+):(\d+)/;
+
+/** The project's own frames, innermost first. */
+export function projectFrames(stack: string): Frame[] {
+  const frames: Frame[] = [];
+  for (const line of stack.split('\n')) {
+    const match = FRAME.exec(line);
+    if (match && !match[1].startsWith(runtime)) {
+      const frame = originalPosition(match[1], Number(match[2]), Number(match[3]));
+      if (frame) {
+        frames.push(frame);
+      }
+    }
+  }
+  return frames;
+}
+
+const place = ({ path, line, column }: Frame) => `${relative(root, path)}:${line}:${column}`;
+
+function excerpt({ path, line, column }: Frame): string {
+  try {
+    const lines = readFileSync(path, 'utf8').split('\n');
+    const from = Math.max(0, line - 2);
+    return lines.slice(from, line + 1).flatMap((text, index) => {
+      const number = from + index + 1;
+      const row = `${number === line ? '>' : ' '} ${String(number).padStart(4)} | ${text}`;
+      return number === line ? [row, `       | ${' '.repeat(column - 1)}^`] : [row];
+    }).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+export function reportError(thrown: unknown): ReportedError {
+  if (!(thrown instanceof Error)) {
+    return { message: `Thrown: ${inspect(thrown)}`, stack: '', location: null };
+  }
+  const name = thrown.name && thrown.name !== 'Error' ? `${thrown.name}: ` : '';
+  let message = thrown.message.startsWith(name) ? thrown.message : name + thrown.message;
+  for (let cause = thrown.cause, depth = 0; cause !== undefined && depth < 5; depth += 1) {
+    message += `\nCause: ${cause instanceof Error ? cause.message : inspect(cause)}`;
+    cause = cause instanceof Error ? cause.cause : undefined;
+  }
+  const stack = String(thrown.stack ?? '');
+  const frames = projectFrames(stack);
+  if (frames.length === 0) {
+    const trace = stack.split('\n').filter(line => line.trimStart().startsWith('at ')).slice(0, 8);
+    return { message, stack: trace.join('\n'), location: null };
+  }
+  const code = excerpt(frames[0]);
+  return {
+    message: code ? `${message}\n\n${code}\n` : message,
+    stack: frames.map(frame => `at ${place(frame)}`).join('\n'),
+    location: frames.slice(0, 4).map(place).join('\n    at ')
+  };
+}

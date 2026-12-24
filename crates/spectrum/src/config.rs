@@ -1,0 +1,202 @@
+//! `spectrum.config.json` plus command-line overrides.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Parser, Debug, Default)]
+#[command(name = "spectrum", version, about = "A fast, concurrent API test runner")]
+pub struct Cli {
+    /// Only run spec files whose path contains one of these strings
+    pub filters: Vec<String>,
+    /// Project root
+    #[arg(long, default_value = ".")]
+    pub root: PathBuf,
+    /// Config file, relative to the root [default: spectrum.config.json]
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+    /// Only run tests matching this JavaScript regular expression
+    #[arg(short, long)]
+    pub grep: Option<String>,
+    /// Skip tests matching this JavaScript regular expression
+    #[arg(short = 'G', long)]
+    pub grep_invert: Option<String>,
+    /// How many tests may run at once, over all processes
+    #[arg(short = 'j', long)]
+    pub concurrency: Option<usize>,
+    /// How many Node processes share those tests
+    #[arg(short, long)]
+    pub processes: Option<usize>,
+    /// Retries per failed test
+    #[arg(long)]
+    pub retries: Option<u32>,
+    /// Test timeout in milliseconds
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Write a JSON report to this path
+    #[arg(long, value_name = "PATH")]
+    pub json: Option<PathBuf>,
+    /// List the selected tests without running them
+    #[arg(long)]
+    pub list: bool,
+    /// Print every test as it finishes
+    #[arg(short, long)]
+    pub verbose: bool,
+}
+
+/// Caps how many matching tests run at once, for example tests that share a small user pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limit {
+    pub grep: String,
+    pub max: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Backoff {
+    pub enabled: bool,
+    /// Response statuses that mean the backend is overloaded.
+    pub statuses: Vec<u16>,
+    /// How many of those within two seconds trigger a slowdown.
+    pub threshold: usize,
+    /// Concurrency never drops below this.
+    pub min: usize,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self { enabled: true, statuses: vec![429, 503], threshold: 3, min: 4 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    #[serde(rename = "$schema", skip_serializing)]
+    pub schema: Option<String>,
+    pub test_dir: PathBuf,
+    pub test_match: Vec<String>,
+    pub concurrency: usize,
+    pub processes: Option<usize>,
+    pub timeout: u64,
+    pub expect_timeout: u64,
+    pub retries: u32,
+    pub grep: Option<String>,
+    pub grep_invert: Option<String>,
+    pub limits: Vec<Limit>,
+    /// Tests matching this expression run alone in a separate process (CPU-heavy work).
+    pub exclusive: Option<String>,
+    pub backoff: Backoff,
+    /// Import specifiers to replace. The value `spectrum` means the runner's own API.
+    pub alias: BTreeMap<String, String>,
+    /// Modules that are only imported by a computed path, which the compiler cannot follow.
+    pub include: Vec<String>,
+    /// Project modules that all slots share instead of getting their own copy.
+    pub shared: Vec<String>,
+    /// Fixture options applied to every test, like `test.use()`.
+    #[serde(rename = "use")]
+    pub use_options: serde_json::Map<String, Value>,
+    /// File that runs before any spec file is loaded.
+    pub global_setup: Option<PathBuf>,
+    /// File that runs after the last test.
+    pub global_teardown: Option<PathBuf>,
+    pub output_dir: PathBuf,
+    /// A process that stays silent this long is considered stuck and replaced.
+    pub hang_timeout: u64,
+    /// Node executable. Defaults to the one that started the `spectrum` command.
+    pub node: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema: None,
+            test_dir: ".".into(),
+            test_match: vec!["**/*.{spec,test}.{ts,mts,js,mjs}".into()],
+            concurrency: 64,
+            processes: None,
+            timeout: 30_000,
+            expect_timeout: 5_000,
+            retries: 0,
+            grep: None,
+            grep_invert: None,
+            limits: vec![],
+            exclusive: None,
+            backoff: Backoff::default(),
+            alias: BTreeMap::new(),
+            include: vec![],
+            shared: vec![],
+            use_options: serde_json::Map::new(),
+            global_setup: None,
+            global_teardown: None,
+            output_dir: "test-results".into(),
+            hang_timeout: 60_000,
+            node: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(cli: &Cli) -> Result<(PathBuf, Self)> {
+        let root = std::fs::canonicalize(&cli.root)
+            .with_context(|| format!("Root {} does not exist", cli.root.display()))?;
+        let file = root.join(cli.config.as_deref().unwrap_or(Path::new("spectrum.config.json")));
+        let mut config = if file.exists() {
+            let text = std::fs::read_to_string(&file)?;
+            serde_json::from_str(&text).with_context(|| format!("Invalid config {}", file.display()))?
+        } else if cli.config.is_some() {
+            bail!("Config {} does not exist", file.display());
+        } else {
+            Self::default()
+        };
+
+        if let Some(value) = cli.concurrency {
+            config.concurrency = value;
+        }
+        if let Some(value) = cli.retries {
+            config.retries = value;
+        }
+        if let Some(value) = cli.timeout {
+            config.timeout = value;
+        }
+        config.processes = cli.processes.or(config.processes);
+        config.grep = cli.grep.clone().or(config.grep);
+        config.grep_invert = cli.grep_invert.clone().or(config.grep_invert);
+
+        if config.concurrency == 0 || config.processes == Some(0) {
+            bail!("concurrency and processes must be at least 1");
+        }
+        if let Some(limit) = config.limits.iter().find(|limit| limit.max == 0) {
+            bail!("Limit for {:?} must allow at least one test", limit.grep);
+        }
+        config.backoff.min = config.backoff.min.clamp(1, config.concurrency);
+        config.test_dir = std::fs::canonicalize(root.join(&config.test_dir))
+            .with_context(|| format!("testDir {} does not exist", config.test_dir.display()))?;
+        for (name, file) in [("globalSetup", &mut config.global_setup), ("globalTeardown", &mut config.global_teardown)] {
+            if let Some(path) = file {
+                *path = std::fs::canonicalize(root.join(&*path))
+                    .with_context(|| format!("{name} {} does not exist", path.display()))?;
+            }
+        }
+        config.output_dir = root.join(&config.output_dir);
+        Ok((root, config))
+    }
+
+    pub fn node(&self) -> String {
+        self.node.clone().or_else(|| std::env::var("SPECTRUM_NODE").ok()).unwrap_or_else(|| "node".into())
+    }
+
+    /// One process handles many waiting tests, so processes follow CPU cores rather than tests.
+    pub fn process_count(&self, tests: usize) -> usize {
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let wanted = self.processes.unwrap_or_else(|| self.concurrency.div_ceil(32).min(cores));
+        wanted.min(self.concurrency).min(tests.max(1))
+    }
+}
