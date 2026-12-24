@@ -24,6 +24,27 @@ your backend and not by the machine that runs the tests.
 - A few Node processes run the tests. Each has many *slots*, and each slot runs one test at a time.
 - Each slot has its own copy of your modules, globals, `process.env` and worker fixtures. After a failure the slot starts fresh.
 
+## How tests run, compared to Playwright
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-tests-run-dark.svg">
+  <img src="docs/how-tests-run-light.svg" alt="Playwright runs 60 tests at once in 60 processes that mostly wait. spectrum runs them in 3 processes, where other tests continue while one waits.">
+</picture>
+
+| | Playwright | spectrum |
+|---|---|---|
+| 60 tests at once | 60 worker processes | 3 Node processes with 20 slots each |
+| While a test waits | Its process waits too | Its process runs other tests |
+| TypeScript | Each worker loads the spec files it needs, compiled code is cached on disk | Compiled once per run, in Rust |
+| Next test | In file order | The longest first, known from earlier runs |
+| What keeps tests apart | Separate processes | Separate modules, globals, `process.env` and worker fixtures per slot |
+| After a failure | A new process | A fresh slot in the same process |
+
+At the same concurrency, waiting for the backend takes equally long in both. The difference is what each concurrent test
+costs in memory and CPU, and so how many can run at once. The [benchmark](#benchmark) has numbers.
+
+Sharing a process has a price: see [what is not isolated](#what-is-not-isolated).
+
 ## Install
 
 spectrum is an npm package with a prebuilt binary per platform, so users do not need Rust. Until it is published, build
