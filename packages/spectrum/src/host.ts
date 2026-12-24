@@ -18,7 +18,7 @@ import { configureRequests, requestCount } from './request.ts';
 import { stopWorkerFixtures, UnitRunner } from './runner.ts';
 
 interface Manifest { root: string; config: Config; globals: string[] }
-interface Load { t: 'load'; file: number; path: string; slot: number }
+interface Load { t: 'load'; run: number | null; file: number; path: string; slot: number }
 interface Run { t: 'run'; run: number; path: string; slot: number; tests: number[]; retry: number; serial: boolean }
 type Command = Load | Run | { t: 'exit' };
 
@@ -154,12 +154,12 @@ class Host {
     return this.preloaded;
   }
 
-  private async load({ file, path, slot }: Load): Promise<void> {
+  private async load({ run, file, path, slot }: Load): Promise<void> {
     try {
       const suite = await this.file(this.slots[slot], path, true);
-      this.send({ t: 'loaded', file, tests: collect(suite, relative(this.manifest.root, path), this.config) });
+      this.send({ t: 'loaded', run, file, tests: collect(suite, relative(this.manifest.root, path), this.config) });
     } catch (error) {
-      this.send({ t: 'loaded', file, tests: [], error: reportError(error) });
+      this.send({ t: 'loaded', run, file, tests: [], error: reportError(error) });
     }
   }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -33,7 +33,7 @@ test('functions run around the tests and can keep a server running', async t => 
         const context = await request.newContext({ baseURL: process.env.SERVER_URL });
         writeFileSync('cases.json', JSON.stringify([await (await context.get('/')).text(), config.projects[0].use.baseURL]));
         console.log('visible to the user');
-        log('setup');
+        log('setup' + config.grep!.source + config.grepInvert);
         return async () => { await sleep(20); server.close(); log('returned'); };
       }`,
     'teardown.ts': `${head} export default () => { log('teardown'); };`,
@@ -48,10 +48,10 @@ test('functions run around the tests and can keep a server running', async t => 
         });
       }`
   }, { ...hooks, use: { baseURL: 'http://configured' } });
-  const { code, outcome, report, output } = await run(root, [], { env: { REMOVED: 'x' } });
+  const { code, outcome, report, output } = await run(root, ['-g', '.'], { env: { REMOVED: 'x' } });
   assert.equal(code, 0, output);
   assert.deepEqual(outcome, { 'from setup': 'passed', 'http://configured': 'passed' });
-  assert.equal(logOf(root), 'setup test test returned teardown');
+  assert.equal(logOf(root), 'setup.undefined test test returned teardown');
   assert.match(output, /visible to the user/);
   assert.ok(report.stats.setupMs > 0);
 });
@@ -109,6 +109,41 @@ test('the teardown runs when tests or files fail, and its own failure counts', a
   const stopped = await run(broken);
   assert.equal(stopped.code, 2, stopped.output);
   assert.equal(logOf(broken), 'teardown');
+});
+
+test('files can wait for data while other tests already run', async t => {
+  const files = {
+    'setup.ts': `${head}
+      import type { GlobalConfig } from 'spectrum';
+      export default (config: GlobalConfig) => {
+        const prepare = async (name: string, ms: number) => { await sleep(ms); writeFileSync(name + '.json', JSON.stringify([name + ' 1', name + ' 2'])); log(name); };
+        config.defer('data/one*.spec.ts', prepare('one', 200));
+        config.defer([config.rootDir + '/data/two.spec.ts'], prepare('two', 400));
+        config.defer(['data/both.spec.ts'], prepare('three', 300));
+        config.defer(['data/b*.spec.ts'], prepare('four', 250));
+        config.defer('data/broken.spec.ts', sleep(100).then(() => { throw new Error('no data'); }));
+        return () => log('returned');
+      };`,
+    'a.spec.ts': passing.replace("log('test')", "log('early')"),
+    ...Object.fromEntries([['one', 'one'], ['two', 'two'], ['both', 'three'], ['broken', 'one']].map(([file, data]) => [`data/${file}.spec.ts`, `
+      import { test } from 'spectrum'; import { readFileSync } from 'node:fs';
+      for (const name of JSON.parse(readFileSync('${data}.json', 'utf8'))) test(name, () => {});`]))
+  };
+  const root = project(t, files, { globalSetup: 'setup.ts' });
+  const { code, outcome, report, output } = await run(root);
+  assert.equal(code, 1, output);
+  assert.match(logOf(root), /^early one four three two returned$/);
+  assert.deepEqual(Object.keys(outcome).sort(), ['one 1', 'one 2', 'runs', 'three 1', 'three 2', 'two 1', 'two 2']);
+  assert.equal(report.totals.passed, 7);
+  assert.equal(report.errors.length, 1, output);
+  assert.match(report.errors[0].message, /^data\/broken\.spec\.ts could not be loaded\nno data/);
+
+  const only = project(t, { ...files, 'data/kill.spec.ts': 'process.kill(process.pid, "SIGKILL");', 'data/broken.spec.ts': '' }, { globalSetup: 'setup.ts' });
+  const config = readFileSync(join(only, 'setup.ts'), 'utf8').replace("'data/broken.spec.ts'", "'data/kill.spec.ts'").replace("throw new Error('no data');", '');
+  writeFileSync(join(only, 'setup.ts'), config);
+  const crashed = await run(only);
+  assert.match(crashed.report.errors[0].message, /^data\/kill\.spec\.ts could not be loaded\nIts process was lost/, crashed.output);
+  assert.equal(crashed.report.totals.passed, 7);
 });
 
 test('listing does not run the setup', async t => {

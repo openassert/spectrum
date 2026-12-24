@@ -106,6 +106,21 @@ export default async function setup(config: GlobalConfig) {
 - A file without a default function is treated as a plain script. It is finished when it has nothing left to wait for.
 - `--list` does not run the setup.
 
+### Data that takes long to prepare
+
+`config.defer(files, promise)` holds back only the spec files that need some data. All other tests start at once.
+
+```ts
+import type { GlobalConfig } from 'spectrum';
+
+export default function setup(config: GlobalConfig) {
+  config.defer('tests/reports/**/*.spec.ts', createReports());
+  config.defer(['tests/invoices.spec.ts'], createInvoices());
+}
+```
+
+A file that is named more than once waits for all of its promises. When a promise rejects, only its files fail.
+
 ## Choosing the concurrency
 
 More is not always faster, because a busy backend answers more slowly. Try a few values and keep the fastest one. Put all

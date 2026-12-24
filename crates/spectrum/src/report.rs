@@ -112,14 +112,20 @@ impl Reporter {
         if self.color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() }
     }
 
-    pub fn begin(&mut self, total: usize, stats: &Stats) {
+    /// Tests of a file that was loaded later.
+    pub fn add(&mut self, tests: usize) {
+        self.total += tests;
+    }
+
+    pub fn begin(&mut self, total: usize, deferred: usize, stats: &Stats) {
         self.total = total;
         println!(
-            "Running {total} tests from {} files, {} at once on {} process{}\n",
-            stats.files,
-            stats.concurrency.min(total.max(1)),
+            "Running {total} tests from {} files, {} at once on {} process{}{}\n",
+            stats.files - deferred,
+            if deferred > 0 { stats.concurrency } else { stats.concurrency.min(total.max(1)) },
             stats.processes,
             if stats.processes == 1 { "" } else { "es" },
+            if deferred > 0 { format!(". {deferred} more files wait for the global setup.") } else { String::new() },
         );
     }
 

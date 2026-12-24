@@ -8,8 +8,8 @@ use serde_json::Value;
 #[derive(Debug, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Command<'a> {
-    /// Evaluate a spec file and report its tests.
-    Load { file: usize, path: &'a str, slot: usize },
+    /// Evaluate a spec file and report its tests. `run` is set once tests are already running.
+    Load { run: Option<u64>, file: usize, path: &'a str, slot: usize },
     /// Run tests of one file, in order, on one slot.
     Run { run: u64, file: usize, path: &'a str, slot: usize, tests: &'a [usize], retry: u32, serial: bool },
     /// Tear down slots and exit.
@@ -87,11 +87,19 @@ pub struct HostStats {
     pub requests: u64,
 }
 
+/// Spec files that the global setup holds back until some data is ready.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Deferred {
+    pub id: usize,
+    /// Paths, or patterns relative to the root.
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
-    Loaded { file: usize, tests: Vec<TestCase>, error: Option<TestError> },
+    Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
     Result { run: u64, ordinal: usize, attempt: Attempt },
     Done { run: u64 },
     /// The backend answered with an overload status.
@@ -105,5 +113,9 @@ pub enum Message {
         errors: Vec<TestError>,
         #[serde(default)]
         environment: BTreeMap<String, Option<String>>,
+        #[serde(default)]
+        deferred: Vec<Deferred>,
     },
+    /// What deferred files were waiting for is there, or will never come.
+    Ready { id: usize, error: Option<TestError> },
 }

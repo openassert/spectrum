@@ -25,6 +25,7 @@ pub enum Lane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub file: usize,
+    /// Empty when the file itself still has to be loaded.
     pub tests: Vec<usize>,
     /// Duration in earlier runs, in milliseconds.
     pub estimate: Option<u64>,
@@ -119,9 +120,13 @@ impl Scheduler {
     }
 
     /// Longest first, so that no long test starts last. Unknown tests may be long, so they lead.
-    pub fn enqueue(&mut self, mut units: Vec<Unit>) {
-        units.sort_by_key(|unit| std::cmp::Reverse(unit.estimate.unwrap_or(u64::MAX)));
+    /// Retries stay in front, and so do files, because nobody knows yet what is in them.
+    pub fn enqueue(&mut self, units: Vec<Unit>) {
         self.queue.extend(units);
+        self.queue.make_contiguous().sort_by_key(|unit| {
+            let urgent = unit.retry > 0 || unit.tests.is_empty();
+            (!urgent, std::cmp::Reverse(unit.estimate.unwrap_or(u64::MAX)))
+        });
     }
 
     /// Retries go first: they are the most likely to keep the run open.
