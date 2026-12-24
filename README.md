@@ -186,9 +186,9 @@ divided by the concurrency, or the longest test if that takes longer.
 | Runner | Concurrency | Ideal | Wall time | CPU time | Peak memory |
 |---|---|---|---|---|---|
 | Playwright 1.61.1 | 60 | 38.2s | 49.6s | 178.2s | 7821 MB |
-| spectrum, first run | 60 | 38.2s | 40.9s | 8.2s | 427 MB |
-| spectrum, first run | 180 | 12.7s | 15.6s | 9.4s | 928 MB |
-| spectrum, known durations | 600 | 3.9s | 4.4s | 7.5s | 1410 MB |
+| spectrum, first run | 60 | 38.2s | 40.9s | 11.6s | 564 MB |
+| spectrum, known durations | 180 | 12.7s | 13.4s | 10.5s | 1149 MB |
+| spectrum, known durations | 600 | 3.9s | 4.4s | 7.4s | 1415 MB |
 
 Playwright was not measured above 60, to avoid running this machine out of memory with 180 worker processes.
 
