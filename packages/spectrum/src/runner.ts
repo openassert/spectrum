@@ -6,11 +6,12 @@ import { reportError, SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { FixtureStore, parameterNames } from './fixtures.ts';
 import type { Fixture, Invoke } from './fixtures.ts';
-import { applyModifier, fixturePool, tagsOf, timeoutOf, titlesOf } from './registry.ts';
+import { annotationsOf, applyModifier, fixturePool, tagsOf, testId, timeoutOf, titlesOf } from './registry.ts';
 import type { FileSuite, Hook, Suite, Test } from './registry.ts';
 import { TestInfo } from './test-info.ts';
+import type { TestStatus } from './test-info.ts';
 
-export interface Step { title: string; duration: number; error?: string; steps: Step[] }
+export interface Step { title: string; startedAt: number; duration: number; error?: string; steps: Step[] }
 
 export interface Attempt {
   status: 'passed' | 'failed' | 'timedOut' | 'skipped';
@@ -22,7 +23,8 @@ export interface Attempt {
   output: string;
   steps: Step[];
   annotations: { type: string; description?: string }[];
-  attachments: unknown[];
+  attachments: { name: string; contentType: string; path?: string; /** Base64, only sent for reporters. */ body?: string }[];
+  expectedStatus?: TestStatus;
 }
 
 const OUTPUT_LIMIT = 256 * 1024;
@@ -126,7 +128,7 @@ export class RunningTest {
   }
 
   async step<T>(title: string, body: () => T | Promise<T>): Promise<T> {
-    const step: Step = { title, duration: 0, steps: [] };
+    const step: Step = { title, startedAt: Date.now(), duration: 0, steps: [] };
     const siblings = this.openSteps.at(-1)?.steps ?? this.steps;
     siblings.push(step);
     this.openSteps.push(step);
@@ -134,7 +136,7 @@ export class RunningTest {
     try {
       return await body();
     } catch (error) {
-      step.error = error instanceof Error ? error.message.split('\n')[0] : String(error);
+      step.error = error instanceof Error ? `${error.name}: ${error.message}`.split('\n')[0] : String(error);
       throw error;
     } finally {
       step.duration = Math.round(performance.now() - startedAt);
@@ -169,11 +171,12 @@ export class UnitRunner {
     let budget: Budget | undefined;
     const info = new TestInfo({
       title: test.title,
+      id: testId(this.file, test),
       titlePath: [this.file.path, ...titlesOf(test)],
       file: this.file.path,
-      line: test.line,
+      line: test.place.line,
       tags: tagsOf(test),
-      annotations: [...chain.flatMap(({ annotations }) => annotations), ...test.annotations],
+      annotations: annotationsOf(test),
       retry: this.retry,
       slot: slot.index,
       timeout: timeoutOf(test.suite, config),
@@ -219,7 +222,9 @@ export class UnitRunner {
           }
         }
         const values = await fixtures.resolve(parameterNames(test.callback), pool, invoke, info);
-        await invoke('test body', () => test.callback(values, info));
+        // Not called as a method, which would show up in stack traces.
+        const { callback } = test;
+        await invoke('test body', () => callback(values, info));
       });
       if (info.errors.length > 0) {
         status = 'failed';
@@ -263,16 +268,21 @@ export class UnitRunner {
     if (!ok && info.errors.length === 0) {
       running.fail(new Error('This test was expected to fail, but it passed'));
     }
+    const saved = ok ? [] : info.saveAttachments();
+    const reported = config.reporter.length > 0;
     const attempt: Attempt = {
       status,
       ok,
       startedAt: startDate,
       duration: performance.now() - startedAt,
-      errors: ok ? [] : info.errors,
+      errors: info.errors,
       output: running.output,
       steps: running.steps,
       annotations: info.annotations,
-      attachments: ok ? info.attachments.map(({ name, contentType }) => ({ name, contentType })) : info.saveAttachments()
+      attachments: info.attachments.map(({ name, contentType, body }, index) => ({
+        name, contentType, path: saved[index]?.path, body: reported ? body.toString('base64') : undefined
+      })),
+      expectedStatus: info.expectedStatus
     };
     slot.test = undefined;
     return attempt;
@@ -282,7 +292,8 @@ export class UnitRunner {
     kind: string, hook: Hook, testPool: ReturnType<typeof fixturePool>, fixtures: FixtureStore, invoke: Invoke, info: TestInfo
   ): Promise<void> {
     const values = await fixtures.resolve(parameterNames(hook.callback), testPool, invoke, info);
-    await invoke(`${kind} hook${hook.title ? ` "${hook.title}"` : ''}`, () => hook.callback(values, info));
+    const { callback } = hook;
+    await invoke(`${kind} hook${hook.title ? ` "${hook.title}"` : ''}`, () => callback(values, info));
   }
 
   private async enter(suite: Suite, info: TestInfo): Promise<void> {

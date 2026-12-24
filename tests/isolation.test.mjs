@@ -190,11 +190,14 @@ test('modules imported by a computed path are compiled when they are included', 
 
 test('specs written for another runner work through an alias', async t => {
   const root = project(t, {
+    'node_modules/plugin/package.json': '{ "name": "plugin", "type": "module", "exports": "./index.js" }',
+    'node_modules/plugin/index.js': `import { test } from '@playwright/test'; export const note = text => test.info().attach('note', { body: text });`,
     'a.spec.ts': `
       import { test as base, expect, request, type APIResponse } from '@playwright/test';
+      import { note } from 'plugin';
       const test = base.extend<{ n: number }>({ n: [1, { option: true }] });
       test.use({ n: 2 });
-      test('aliased', async ({ n }) => { let response: APIResponse | undefined; expect(n).toBe(2); expect(await request.newContext()).toBeDefined(); });`
+      test('aliased', async ({ n }, info) => { await note('from a package'); expect(info.attachments[0].body.toString()).toBe('from a package'); let response: APIResponse | undefined; expect(n).toBe(2); expect(await request.newContext()).toBeDefined(); });`
   }, { alias: { '@playwright/test': 'spectrum' } });
   const { code, output } = await run(root);
   assert.equal(code, 0, output);

@@ -1,12 +1,12 @@
-import { createHash } from 'node:crypto';
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import { SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 
 export interface Annotation { type: string; description?: string }
-export interface Attachment { name: string; contentType: string; path?: string; body?: Buffer }
+export interface Attachment { name: string; contentType: string; body: Buffer; /** Where it came from, if it was a file. */ path?: string }
 export type ModifierKind = 'skip' | 'fixme' | 'fail' | 'slow';
 export type TestStatus = 'passed' | 'failed' | 'timedOut' | 'skipped';
 
@@ -14,6 +14,7 @@ export type TestStatus = 'passed' | 'failed' | 'timedOut' | 'skipped';
 export interface Project { name: string; retries: number; timeout: number; use: Record<string, unknown> }
 
 interface Setup {
+  id: string;
   title: string;
   titlePath: string[];
   file: string;
@@ -68,7 +69,7 @@ export class TestInfo {
     this.timeout = setup.timeout;
     this.expectedStatus = setup.expectedStatus;
     this.onTimeoutChange = setup.onTimeoutChange;
-    this.testId = createHash('sha256').update([setup.file, ...setup.titlePath].join('\0')).digest('hex').slice(0, 16);
+    this.testId = setup.id;
     const slug = setup.title.replace(/[^\p{L}\p{N}]+/gu, '-').slice(0, 60).replace(/^-|-$/g, '');
     this.outputDir = join(setup.outputRoot, `${slug}-${this.testId}${setup.retry ? `-retry${setup.retry}` : ''}`);
   }
@@ -125,19 +126,17 @@ export class TestInfo {
       throw new Error('attach() needs either a body or a path');
     }
     const contentType = options.contentType ?? (typeof body === 'string' ? 'text/plain' : 'application/octet-stream');
-    this.attachments.push({ name, contentType, path, body: typeof body === 'string' ? Buffer.from(body) : body });
+    // A file may be gone by the time the test ends.
+    const content = path === undefined ? Buffer.from(body as string | Buffer) : await readFile(path);
+    this.attachments.push({ name, contentType, path, body: content });
   }
 
-  /** Files are only written for tests that need a closer look. */
+  /** Files are only written for tests that need a closer look. Reporters get the content itself. */
   saveAttachments(): { name: string; contentType: string; path: string }[] {
     return this.attachments.map(({ name, contentType, path, body }, index) => {
       const file = path ? basename(path) : `${name.replace(/[^\w.-]+/g, '-')}${contentType.includes('json') ? '.json' : ''}`;
       const target = this.outputPath(`${index + 1}-${file}`);
-      if (path) {
-        copyFileSync(path, target);
-      } else {
-        writeFileSync(target, body!);
-      }
+      writeFileSync(target, body);
       return { name, contentType, path: target };
     });
   }

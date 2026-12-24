@@ -79,7 +79,9 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
 | `globalSetup`, `globalTeardown` | | Files that run before and after all tests, see below |
 | `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
-| `alias` | | Replace import specifiers |
+| `reporter` | | Your own reporters, see below |
+| `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
+| `alias` | | Replace import specifiers, in your code and in packages |
 | `shared` | | Project modules that all slots of a process share |
 | `outputDir` | `test-results` | Attachments of failed tests |
 | `hangTimeout` | 60000 | Replace a Node process that is silent for this long |
@@ -121,6 +123,35 @@ export default function setup(config: GlobalConfig) {
 
 A file that is named more than once waits for all of its promises. When a promise rejects, only its files fail.
 
+## Reporters
+
+Reporters for Playwright work here as well. `reporter` takes files and packages, with options if needed:
+
+```json
+{ "reporter": ["./reports/progress.ts", ["some-reporter-package", { "outputDir": "reports" }]] }
+```
+
+```ts
+import type { Reporter, TestCase, TestResult } from 'spectrum';
+
+export default class Slowest implements Reporter {
+  onTestEnd(test: TestCase, result: TestResult) {
+    if (result.duration > 10_000) {
+      console.log(`${test.title} took ${result.duration}ms`);
+    }
+  }
+}
+```
+
+- Reporters run in a process of their own, so a slow one does not slow down the tests. They start after `globalSetup`.
+- `onBegin` receives all tests. If files wait for data from `config.defer`, it is called once they are loaded, and events
+  from before that follow right after it.
+- `globalTeardown` runs after reporters have handled all test results, and before `onEnd`.
+- `onEnd` may return `{ status }` to change the result of the run.
+- A reporter that cannot be loaded stops the run before the first test. One that throws later is only mentioned.
+- Steps are those from `test.step`. `stdout` holds everything a test printed, to either stream.
+- Playwright's built-in reporters, such as `html`, are not included. Use `--json` for a machine-readable report.
+
 ## Choosing the concurrency
 
 More is not always faster, because a busy backend answers more slowly. Try a few values and keep the fastest one. Put all
@@ -136,7 +167,7 @@ lets existing specs run without edits:
 { "alias": { "@playwright/test": "spectrum" } }
 ```
 
-There are no browser fixtures, projects, custom reporters or traces.
+There are no browser fixtures, projects or traces.
 
 ## What is not isolated
 

@@ -48,6 +48,9 @@ pub struct Cli {
     /// Print every test as it finishes
     #[arg(short, long)]
     pub verbose: bool,
+    /// Leave results to the reporters from the config
+    #[arg(short, long, conflicts_with = "verbose")]
+    pub quiet: bool,
 }
 
 /// Caps how many matching tests run at once, for example tests that share a small user pool.
@@ -73,6 +76,34 @@ pub struct Backoff {
 impl Default for Backoff {
     fn default() -> Self {
         Self { enabled: true, statuses: vec![429, 503], threshold: 3, min: 4 }
+    }
+}
+
+/// `"./reporter.ts"` or `["package", { "option": 1 }]`, as in Playwright.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ReporterEntry")]
+pub struct ReporterConfig {
+    pub name: String,
+    pub options: Value,
+    /// Filled in once the name is resolved.
+    pub path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReporterEntry {
+    Name(String),
+    Single((String,)),
+    WithOptions(String, Value),
+}
+
+impl From<ReporterEntry> for ReporterConfig {
+    fn from(entry: ReporterEntry) -> Self {
+        let (name, options) = match entry {
+            ReporterEntry::Name(name) | ReporterEntry::Single((name,)) => (name, Value::Object(serde_json::Map::new())),
+            ReporterEntry::WithOptions(name, options) => (name, options),
+        };
+        Self { name, options, path: PathBuf::new() }
     }
 }
 
@@ -109,6 +140,12 @@ pub struct Config {
     pub global_setup: Option<PathBuf>,
     /// File that runs after the last test.
     pub global_teardown: Option<PathBuf>,
+    /// Classes that follow the run, with Playwright's reporter interface.
+    pub reporter: Vec<ReporterConfig>,
+    /// Leaves results to the reporters.
+    pub quiet: bool,
+    #[serde(skip_deserializing)]
+    pub version: &'static str,
     pub output_dir: PathBuf,
     /// A process that stays silent this long is considered stuck and replaced.
     pub hang_timeout: u64,
@@ -139,6 +176,9 @@ impl Default for Config {
             preload: vec![],
             global_setup: None,
             global_teardown: None,
+            reporter: vec![],
+            quiet: false,
+            version: env!("CARGO_PKG_VERSION"),
             output_dir: "test-results".into(),
             hang_timeout: 60_000,
             node: None,
@@ -169,6 +209,7 @@ impl Config {
         if let Some(value) = cli.timeout {
             config.timeout = value;
         }
+        config.quiet |= cli.quiet;
         config.processes = cli.processes.or(config.processes);
         config.grep = cli.grep.clone().or(config.grep);
         config.grep_invert = cli.grep_invert.clone().or(config.grep_invert);

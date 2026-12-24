@@ -15,7 +15,9 @@ test('failures point at the TypeScript source', async t => {
   const { code, test: find } = await run(root);
   assert.equal(code, 1);
   const [error] = find('fails').attempts[0].errors;
-  assert.match(error.message, /too big\nCause: root cause[\s\S]*>\s+5 \|\s+throw new Error/);
+  assert.equal(error.message, 'too big\nCause: root cause');
+  assert.match(error.snippet, />\s+5 \|\s+throw new Error/);
+  assert.match(error.stack, /at check \(\S+helper\.ts:5:\d+\)/);
   assert.match(error.location, /^src\/helper\.ts:5:\d+\n\s+at a\.spec\.ts:6:/);
   assert.equal(find('fails').line, 5);
 });

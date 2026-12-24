@@ -5,6 +5,7 @@ mod global;
 mod hosts;
 mod protocol;
 mod report;
+mod reporters;
 mod run;
 mod scheduler;
 

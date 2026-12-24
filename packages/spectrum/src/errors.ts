@@ -2,10 +2,22 @@
 import { SourceMap } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 
 export interface CompiledModule { path: string; map: string; shared: boolean }
-export interface ReportedError { message: string; stack: string; location: string | null }
+export interface ReportedError {
+  /** The error's class. Empty when something else than an error was thrown. */
+  name: string;
+  message: string;
+  /** The source lines around the error. */
+  snippet: string;
+  /** Calls with original positions and absolute paths. */
+  stack: string;
+  /** The project's own frames, for people to read. */
+  location: string | null;
+  position: { file: string; line: number; column: number } | null;
+}
 
 export class SkipError extends Error {}
 
@@ -74,9 +86,22 @@ function excerpt({ path, line, column }: Frame): string {
   }
 }
 
+/** The stack with original positions, without the runner's and Node's own frames. */
+function originalStack(stack: string): string {
+  return stack.split('\n').filter(line => /^\s*at /.test(line) && !/\(?node:/.test(line) && !line.includes(runtime)).map(line => {
+    const match = FRAME.exec(line);
+    if (!match) {
+      return line;
+    }
+    const frame = originalPosition(match[1], Number(match[2]), Number(match[3]));
+    const { path, line: row, column } = frame ?? { path: fileURLToPath(match[1]), line: match[2], column: match[3] };
+    return line.replace(match[0], `${path}:${row}:${column}`);
+  }).join('\n');
+}
+
 export function reportError(thrown: unknown): ReportedError {
   if (!(thrown instanceof Error)) {
-    return { message: `Thrown: ${inspect(thrown)}`, stack: '', location: null };
+    return { name: '', message: `Thrown: ${inspect(thrown)}`, snippet: '', stack: '', location: null, position: null };
   }
   const name = thrown.name && thrown.name !== 'Error' ? `${thrown.name}: ` : '';
   let message = thrown.message.startsWith(name) ? thrown.message : name + thrown.message;
@@ -84,16 +109,18 @@ export function reportError(thrown: unknown): ReportedError {
     message += `\nCause: ${cause instanceof Error ? cause.message : inspect(cause)}`;
     cause = cause instanceof Error ? cause.cause : undefined;
   }
-  const stack = String(thrown.stack ?? '');
-  const frames = projectFrames(stack);
+  const raw = String(thrown.stack ?? '');
+  const frames = projectFrames(raw);
+  const base = { name: thrown.name || 'Error', message, stack: originalStack(raw) };
   if (frames.length === 0) {
-    const trace = stack.split('\n').filter(line => line.trimStart().startsWith('at ')).slice(0, 8);
-    return { message, stack: trace.join('\n'), location: null };
+    const trace = raw.split('\n').filter(line => line.trimStart().startsWith('at ')).slice(0, 8);
+    return { ...base, snippet: '', stack: base.stack || trace.join('\n'), location: null, position: null };
   }
-  const code = excerpt(frames[0]);
+  const [{ path, line, column }] = frames;
   return {
-    message: code ? `${message}\n\n${code}\n` : message,
-    stack: frames.map(frame => `at ${place(frame)}`).join('\n'),
-    location: frames.slice(0, 4).map(place).join('\n    at ')
+    ...base,
+    snippet: excerpt(frames[0]),
+    location: frames.slice(0, 4).map(place).join('\n    at '),
+    position: { file: path, line, column }
   };
 }

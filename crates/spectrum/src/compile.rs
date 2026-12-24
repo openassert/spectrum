@@ -192,6 +192,15 @@ impl<'c> Compiler<'c> {
         options
     }
 
+    /// The file behind a reporter's name: a path relative to the root, or a package.
+    pub fn entry(&self, name: &str) -> Option<PathBuf> {
+        let path = self.root.join(name);
+        if path.is_file() {
+            return std::fs::canonicalize(path).ok();
+        }
+        Some(self.resolver.resolve(self.root, name).ok()?.into_path_buf())
+    }
+
     fn resolve(&self, from: &Path, specifier: &str) -> Option<PathBuf> {
         let specifier = self.alias.get(specifier).map_or(specifier, String::as_str);
         if specifier == "spectrum" {

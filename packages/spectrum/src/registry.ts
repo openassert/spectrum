@@ -1,4 +1,6 @@
 // The `test` API: what spec files call while they load, and modifiers they call while they run.
+import { createHash } from 'node:crypto';
+
 import { currentScope, currentTest } from './context.ts';
 import type { Config } from './context.ts';
 import { originalPosition } from './errors.ts';
@@ -20,6 +22,10 @@ export interface Modifier { kind: ModifierKind; condition: Callback; description
 /** Fixture definitions of one `test` object, oldest first. */
 type Layers = readonly FixtureDefinitions[];
 
+export interface Place { line: number; column: number }
+
+const NOWHERE: Place = { line: 0, column: 0 };
+
 export class Suite {
   readonly title: string;
   readonly parent?: Suite;
@@ -27,6 +33,7 @@ export class Suite {
   readonly overrides: FixtureDefinitions[] = [];
   readonly modifiers: Modifier[] = [];
   readonly annotations: Annotation[] = [];
+  place: Place = NOWHERE;
   readonly tags: string[] = [];
   mode?: Mode;
   timeout?: number;
@@ -56,7 +63,7 @@ export interface Test {
   only: boolean;
   skipped: boolean;
   expectFailure: boolean;
-  line: number;
+  place: Place;
 }
 
 /** One loaded copy of a spec file. */
@@ -84,9 +91,9 @@ function loadingFile(caller: string): FileSuite {
   return file;
 }
 
-function callerLine(file: FileSuite, below: Function): number {
+function callerPlace(file: FileSuite, below: Function): Place {
   if (!file.wantLines) {
-    return 0;
+    return NOWHERE;
   }
   const holder: { stack?: string } = {};
   const limit = Error.stackTraceLimit;
@@ -94,7 +101,7 @@ function callerLine(file: FileSuite, below: Function): number {
   Error.captureStackTrace(holder, below);
   Error.stackTraceLimit = limit;
   const match = /(file:\/\/[^\s?()]+)(?:\?[^:\s()]*)?:(\d+):(\d+)/.exec(holder.stack ?? '');
-  return match ? originalPosition(match[1], Number(match[2]), Number(match[3]))?.line ?? 0 : 0;
+  return match ? originalPosition(match[1], Number(match[2]), Number(match[3])) ?? NOWHERE : NOWHERE;
 }
 
 const list = <T>(value: T | T[] | undefined): T[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
@@ -131,16 +138,17 @@ function createTest(layers: Layers): TestType<any, any> {
       only: marks.only ?? false,
       skipped: Boolean(marks.skipped),
       expectFailure: marks.expectFailure ?? false,
-      line: callerLine(file, below)
+      place: callerPlace(file, below)
     });
   };
 
-  const describe = (marks: Marks, args: unknown[]) => {
+  const describe = (marks: Marks, below: Function, args: unknown[]) => {
     const file = loadingFile('test.describe()');
     const { title, details, callback } = typeof args[0] === 'function'
       ? { title: '', details: {} as Details, callback: args[0] as Callback }
       : titled(args);
     const suite = new Suite(title, file.current);
+    suite.place = callerPlace(file, below);
     suite.only = marks.only ?? false;
     suite.skipped = Boolean(marks.skipped);
     suite.mode = marks.mode;
@@ -195,7 +203,9 @@ function createTest(layers: Layers): TestType<any, any> {
   const only = function testOnly(...args: unknown[]) {
     declare({ only: true }, only, args);
   };
-  const describeWith = (marks: Marks) => (...args: unknown[]) => describe(marks, args);
+  const describeWith = (marks: Marks) => function describeSuite(...args: unknown[]) {
+    describe(marks, describeSuite, args);
+  };
 
   return Object.assign(api, {
     only,
@@ -272,6 +282,16 @@ export function fixturePool(layers: Layers, suite: Suite, config: Config): Fixtu
   return pool;
 }
 
+/** What only reporters need. */
+export interface TestDetail {
+  id: string;
+  column: number;
+  suites: ({ title: string } & Place)[];
+  annotations: Annotation[];
+  timeout: number;
+  expectedStatus: 'passed' | 'failed';
+}
+
 export interface CollectedTest {
   ordinal: number;
   titles: string[];
@@ -284,6 +304,7 @@ export interface CollectedTest {
   limits: number[];
   exclusive: boolean;
   retries: number | null;
+  detail: TestDetail;
 }
 
 /** The outermost suite whose tests must share a slot, because of its mode or its one-time hooks. */
@@ -301,6 +322,29 @@ export function timeoutOf(suite: Suite, config: Config): number {
 export const titlesOf = ({ suite, title }: Test): string[] => [...suite.chain.map(each => each.title).filter(Boolean), title];
 
 const declaredTags = ({ suite, tags }: Test): string[] => [...suite.chain.flatMap(each => each.tags), ...tags];
+
+export const annotationsOf = ({ suite, annotations }: Test): Annotation[] => (
+  [...suite.chain.flatMap(each => each.annotations), ...annotations].map(annotation => ({ ...annotation }))
+);
+
+const ids = new WeakMap<FileSuite, string[]>();
+
+/** The same in every run and every slot. Tests that share all titles are numbered. */
+export function testId(file: FileSuite, test: Test): string {
+  let known = ids.get(file);
+  if (!known) {
+    const seen = new Map<string, number>();
+    known = file.tests.map(each => {
+      const key = [file.path, ...titlesOf(each)].join('\0');
+      const count = (seen.get(key) ?? 0) + 1;
+      seen.set(key, count);
+      const id = createHash('sha256').update(key).digest('hex').slice(0, 16);
+      return count > 1 ? `${id}-${count}` : id;
+    });
+    ids.set(file, known);
+  }
+  return known[test.ordinal];
+}
 
 /** Tags from details and from titles. */
 export const tagsOf = (test: Test): string[] => [
@@ -329,14 +373,22 @@ export function collect(file: FileSuite, relativePath: string, config: Config): 
       ordinal: test.ordinal,
       titles,
       tags,
-      line: test.line,
+      line: test.place.line,
       skip: test.skipped || chain.some(({ skipped }) => skipped),
       only: only && (test.only || chain.some(suite => suite.only)),
       group: group ? groups.indexOf(group) : null,
       serial: chain.some(({ mode }) => mode === 'serial'),
       limits: limits.flatMap((limit, index) => (limit.test(text) ? [index] : [])),
       exclusive: exclusive?.test(text) ?? false,
-      retries: last(chain.map(({ retries }) => retries)) ?? null
+      retries: last(chain.map(({ retries }) => retries)) ?? null,
+      detail: {
+        id: testId(file, test),
+        column: test.place.column,
+        suites: chain.filter(({ title }) => title).map(({ title, place: { line, column } }) => ({ title, line, column })),
+        annotations: annotationsOf(test),
+        timeout: timeoutOf(test.suite, config),
+        expectedStatus: test.expectFailure ? 'failed' : 'passed'
+      }
     };
     return { collected, text };
   }).filter(({ text }) => (include?.test(text) ?? true) && !exclude?.test(text)).map(({ collected }) => collected);

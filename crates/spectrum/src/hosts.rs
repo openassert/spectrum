@@ -1,7 +1,7 @@
 //! Starts Node processes and moves messages between them and the run loop.
 
 use std::{
-    io::{BufRead, BufReader, Read, Write, stderr, stdout},
+    io::{BufRead, BufReader, IsTerminal, Read, Write, stderr, stdout},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command as Process, Stdio},
@@ -20,6 +20,8 @@ use crate::{
 const OUTPUT_TAIL: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Events are handled one at a time and not kept, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Connected { host: usize, epoch: u64, stream: TcpStream },
     Message { host: usize, epoch: u64, message: Message },
@@ -40,6 +42,8 @@ pub enum Role {
     Tests,
     /// Runs global setup and teardown. What it prints goes straight to the user.
     Global,
+    /// Runs the project's reporters. Prints to the user as well.
+    Reporters,
 }
 
 pub struct Hosts {
@@ -107,6 +111,7 @@ impl Hosts {
     fn spawn(&mut self, host: usize, slots: usize) -> Result<Host> {
         self.epoch += 1;
         let epoch = self.epoch;
+        let first_slot: usize = self.hosts.iter().take(host).map(|host| host.slots).sum();
         let mut process = Process::new(&self.node);
         for (name, value) in &self.environment {
             match value {
@@ -123,7 +128,15 @@ impl Hosts {
             .env("SPECTRUM_HOST", host.to_string())
             .env("SPECTRUM_EPOCH", epoch.to_string())
             .env("SPECTRUM_SLOTS", slots.to_string())
-            .env("SPECTRUM_ROLE", if self.role == Role::Global { "global" } else { "tests" })
+            .env(
+                "SPECTRUM_ROLE",
+                match self.role {
+                    Role::Tests => "tests",
+                    Role::Global => "global",
+                    Role::Reporters => "reporters",
+                },
+            )
+            .env("SPECTRUM_FIRST_SLOT", first_slot.to_string())
             .env("SPECTRUM_MANIFEST", &self.manifest)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -132,7 +145,7 @@ impl Hosts {
             .with_context(|| format!("Cannot start {:?}. Node 24 or newer must be installed.", self.node))?;
 
         let output = Arc::new(Mutex::new(Vec::new()));
-        let echo = self.role == Role::Global;
+        let echo = self.role != Role::Tests;
         collect_output(child.stdout.take(), &output, echo.then(stdout));
         let stderr = collect_output(child.stderr.take(), &output, echo.then(stderr));
         // A process that dies before it connects never closes a socket, so watch stderr as well.
@@ -259,6 +272,10 @@ fn collect_output(
                 break;
             }
             if let Some(echo) = &mut echo {
+                // Do not write into the progress line.
+                if stderr().is_terminal() {
+                    let _ = stderr().write_all(b"\r\x1b[2K");
+                }
                 let _ = echo.write_all(&chunk[..read]).and_then(|()| echo.flush());
             }
             let mut output = output.lock().unwrap();

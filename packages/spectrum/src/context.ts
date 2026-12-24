@@ -9,6 +9,11 @@ import type { RunningTest } from './runner.ts';
 export interface Limit { grep: string; max: number }
 
 export interface Config {
+  version: string;
+  testDir: string;
+  testMatch: string[];
+  concurrency: number;
+  reporter: { name: string; path: string; options: unknown }[];
   timeout: number;
   expectTimeout: number;
   retries: number;

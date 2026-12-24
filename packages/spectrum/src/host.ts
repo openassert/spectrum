@@ -14,6 +14,7 @@ import { FixtureStore } from './fixtures.ts';
 import { startGlobalHost } from './global-host.ts';
 import { installHelpers } from './helpers.ts';
 import { collect, FileSuite } from './registry.ts';
+import { startReporterHost } from './reporter-host.ts';
 import { configureRequests, requestCount } from './request.ts';
 import { stopWorkerFixtures, UnitRunner } from './runner.ts';
 
@@ -30,6 +31,8 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
   configureExpect(manifest.config.expectTimeout);
   if (process.env.SPECTRUM_ROLE === 'global') {
     startGlobalHost(manifest);
+  } else if (process.env.SPECTRUM_ROLE === 'reporters') {
+    startReporterHost(manifest);
   } else {
     new Host(manifest).connect();
   }
@@ -58,7 +61,7 @@ class Host {
     this.manifest = manifest;
     this.config = manifest.config;
     this.slots = Array.from({ length: Number(process.env.SPECTRUM_SLOTS) }, (_, position) => {
-      const index = Number(process.env.SPECTRUM_HOST) * 1000 + position;
+      const index = Number(process.env.SPECTRUM_FIRST_SLOT) + position;
       return { index, generation: 0, ...freshState(index) };
     });
     isolateGlobals(manifest.globals);
@@ -173,6 +176,9 @@ class Host {
         const test = file.tests[ordinal];
         if (!test) {
           throw new Error('The test disappeared when its file was loaded again. Tests must be the same on every load.');
+        }
+        if (this.config.reporter.length > 0) {
+          this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now() });
         }
         const attempt = await runner.run(test, file.tests[tests[position + 1]]);
         healthy &&= attempt.ok;

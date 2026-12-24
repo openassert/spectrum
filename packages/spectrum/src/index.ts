@@ -9,6 +9,9 @@ export { expect } from './expect.ts';
 
 export type { RequestContext as APIRequestContext, ApiResponse as APIResponse, ContextOptions, RequestOptions } from './request.ts';
 export type { GlobalConfig } from './global-host.ts';
+export type {
+  FullConfig, FullProject, FullResult, Location, Reporter, Suite, TestCase, TestError, TestResult, TestStep
+} from './reporter-types.ts';
 export type { Annotation, TestInfo, TestStatus } from './test-info.ts';
 export type { Expect, Fixtures, Matchers, TestType, Use } from './types.ts';
 export default test;

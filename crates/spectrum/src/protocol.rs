@@ -23,9 +23,18 @@ pub enum Command<'a> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TestError {
+    pub name: String,
     pub message: String,
+    pub snippet: String,
     pub stack: String,
     pub location: Option<String>,
+    pub position: Option<Value>,
+}
+
+impl TestError {
+    pub fn new(message: String) -> Self {
+        Self { name: "Error".into(), message, ..Self::default() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +54,9 @@ pub struct TestCase {
     pub limits: Vec<usize>,
     pub exclusive: bool,
     pub retries: Option<u32>,
+    /// What only reporters need, passed on as it is.
+    #[serde(default)]
+    pub detail: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +88,8 @@ pub struct Attempt {
     pub annotations: Vec<Value>,
     #[serde(default)]
     pub attachments: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<Status>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -100,6 +114,8 @@ pub struct Deferred {
 pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
     Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
+    /// Only sent when there are reporters.
+    Started { run: u64, ordinal: usize, worker: usize, started_at: f64 },
     Result { run: u64, ordinal: usize, attempt: Attempt },
     Done { run: u64 },
     /// The backend answered with an overload status.
@@ -115,6 +131,8 @@ pub enum Message {
         environment: BTreeMap<String, Option<String>>,
         #[serde(default)]
         deferred: Vec<Deferred>,
+        /// The status that reporters settled on.
+        status: Option<String>,
     },
     /// What deferred files were waiting for is there, or will never come.
     Ready { id: usize, error: Option<TestError> },

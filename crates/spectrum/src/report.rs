@@ -88,6 +88,7 @@ pub struct Reporter {
     color: bool,
     live: bool,
     verbose: bool,
+    quiet: bool,
     total: usize,
     finished: usize,
     failed: usize,
@@ -95,12 +96,13 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    pub fn new(verbose: bool) -> Self {
+    pub fn new(verbose: bool, quiet: bool) -> Self {
         let plain = std::env::var_os("NO_COLOR").is_some();
         Self {
             color: stdout().is_terminal() && !plain,
-            live: stderr().is_terminal() && std::env::var_os("CI").is_none(),
+            live: stderr().is_terminal() && std::env::var_os("CI").is_none() && !quiet,
             verbose,
+            quiet,
             total: 0,
             finished: 0,
             failed: 0,
@@ -119,6 +121,9 @@ impl Reporter {
 
     pub fn begin(&mut self, total: usize, deferred: usize, stats: &Stats) {
         self.total = total;
+        if self.quiet {
+            return;
+        }
         println!(
             "Running {total} tests from {} files, {} at once on {} process{}{}\n",
             stats.files - deferred,
@@ -130,6 +135,9 @@ impl Reporter {
     }
 
     pub fn attempt(&mut self, test: &Test, attempt: &Attempt, retrying: bool) {
+        if self.quiet {
+            return;
+        }
         if !retrying {
             self.finished += 1;
             self.failed += usize::from(!attempt.ok);
@@ -159,6 +167,10 @@ impl Reporter {
 
     pub fn error(&self, error: &TestError) {
         indent(&error.message, 4);
+        if !error.snippet.is_empty() {
+            println!();
+            indent(&error.snippet, 4);
+        }
         if let Some(location) = &error.location {
             println!("    {} {location}", self.paint("2", "at"));
         } else if !error.stack.is_empty() {
@@ -189,6 +201,9 @@ impl Reporter {
 
     pub fn finish(&mut self, tests: &[Test], totals: &Totals, stats: &Stats) {
         self.clear();
+        if self.quiet {
+            return;
+        }
         for test in tests.iter().filter(|test| test.outcome() == Outcome::Failed) {
             println!("{} {}", self.paint("31", "failed"), test.name);
         }

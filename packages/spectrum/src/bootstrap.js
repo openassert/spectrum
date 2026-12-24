@@ -13,6 +13,10 @@ for (const [path, module] of Object.entries(manifest.modules)) {
   modules.set(pathToFileURL(path).href, { ...module, path, imports });
 }
 
+// Packages that extend another runner have to work with this one, just like the project's own code.
+const ownNames = new Set(Object.entries(manifest.config.alias).filter(([, target]) => target === 'spectrum').map(([name]) => name));
+const ownEntry = new URL('./index.js', import.meta.url).href;
+
 const split = url => {
   const at = url.indexOf('?');
   return at < 0 ? [url, ''] : [url.slice(0, at), url.slice(at)];
@@ -39,6 +43,9 @@ registerHooks({
     }
     const [parent, slot] = split(context.parentURL);
     const target = modules.get(parent)?.imports.get(specifier);
+    if (target === undefined && ownNames.has(specifier)) {
+      return { url: ownEntry, format: 'module', shortCircuit: true };
+    }
     if (target === undefined) {
       const resolved = next(specifier, context);
       return modules.has(parent) ? computed(resolved, slot) : resolved;

@@ -59,7 +59,7 @@ impl GlobalHooks {
                     self.hosts.connected(HOST, stream);
                     self.hosts.send(HOST, command);
                 }
-                Ok(Event::Message { message: Message::Finished { mut errors, environment, deferred }, .. }) => {
+                Ok(Event::Message { message: Message::Finished { mut errors, environment, deferred, .. }, .. }) => {
                     for error in &mut errors {
                         error.message = format!("{name} failed\n{}", error.message);
                     }
@@ -79,7 +79,7 @@ impl GlobalHooks {
             }
         }
         let message = format!("{name} failed\n{}", self.stop_reason());
-        Outcome { errors: vec![TestError { message, ..TestError::default() }], ..Outcome::default() }
+        Outcome { errors: vec![TestError::new(message)], ..Outcome::default() }
     }
 
     fn stop_reason(&mut self) -> String {
@@ -98,7 +98,7 @@ impl GlobalHooks {
         }
         if self.stopped && !pending.is_empty() {
             let message = format!("The global setup never finished preparing its data. {}", self.stop_reason());
-            let error = TestError { message, ..TestError::default() };
+            let error = TestError::new(message);
             ready.extend(pending.iter().map(|&id| (id, Some(error.clone()))));
         }
         ready
