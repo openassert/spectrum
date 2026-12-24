@@ -47,8 +47,8 @@ Sharing a process has a price: see [what is not isolated](#what-is-not-isolated)
 
 ## Install
 
-spectrum is an npm package with a prebuilt binary per platform, so users do not need Rust. Until it is published, build
-the packages from this repository. This needs Node 24, pnpm and Rust:
+spectrum will be an npm package with prebuilt binaries, so that you do not need Rust. Until it is published, build it from
+this repository, which needs Node 24, pnpm and Rust:
 
 ```sh
 pnpm install
@@ -169,7 +169,7 @@ export default class Slowest implements Reporter {
   from before that follow right after it.
 - `globalTeardown` runs after reporters have handled all test results, and before `onEnd`.
 - `onEnd` may return `{ status }` to change the result of the run.
-- A reporter that cannot be loaded stops the run before the first test. One that throws later is only mentioned.
+- A reporter that cannot be loaded stops the run before the first test. One that throws later is logged, and the run continues.
 - Steps are those from `test.step`. `stdout` holds everything a test printed, to either stream.
 - Playwright's built-in reporters, such as `html`, are not included. Use `--json` for a machine-readable report.
 
@@ -200,24 +200,25 @@ Concurrent tests share a process, so these are shared too:
 
 ## Benchmark
 
-`pnpm bench` generates 831 spec files with 1,662 tests and runs the same files with both runners against a mock backend
-on the same machine. The tests send 13,435 requests and wait 2,294 seconds for the backend in total. "Ideal" is that wait
-divided by the concurrency, or the longest test if that takes longer.
+1,662 generated tests that mostly wait for a mock backend, as API tests do. Both runners run the same spec files.
 
-| Runner | Concurrency | Ideal | Wall time | CPU time | Peak memory |
+| Runner | Tests at once | Time | Best possible time | CPU time | Memory |
 |---|---|---|---|---|---|
-| Playwright 1.61.1 | 60 | 38.2s | 49.6s | 178.2s | 7821 MB |
-| spectrum, first run | 60 | 38.2s | 40.9s | 11.6s | 564 MB |
-| spectrum, known durations | 180 | 12.7s | 13.4s | 10.5s | 1149 MB |
-| spectrum, known durations | 600 | 3.9s | 4.4s | 7.4s | 1415 MB |
+| Playwright 1.61 | 60 | 49.6s | 38.2s | 178s | 7.8 GB |
+| spectrum | 60 | 40.9s | 38.2s | 12s | 0.6 GB |
+| spectrum | 180 | 13.4s | 12.7s | 11s | 1.1 GB |
+| spectrum | 600 | 4.4s | 3.9s | 7s | 1.4 GB |
 
-Playwright was not measured above 60, to avoid running this machine out of memory with 180 worker processes.
+- **Best possible time** is how long the backend alone takes to answer at that concurrency.
+- **Memory** adds up all processes. Memory that processes share is counted more than once, so Playwright's real usage is
+  lower than shown.
+- **Test order:** spectrum starts the tests that took longest in earlier runs first. The rows for 180 and 600 benefit from
+  that, the one for 60 is a first run.
+- **Hardware:** Apple M5 with 10 cores and 16 GB of memory. Playwright was only run with 60, because 180 worker processes
+  would likely need more memory than that.
 
-Measured once per row on an Apple M5 with 10 cores and 16 GB. Memory is the sum over all processes and counts shared pages
-several times, which inflates the numbers of a runner with many processes. The first run does not know how long tests
-take. Later runs start the longest tests first.
-
-The mock backend never slows down. A real one does, so expect smaller gains there, and raise the concurrency step by step.
+A real backend slows down under load, which the mock does not, so expect smaller gains in practice. Run `pnpm bench` to
+measure it on your own hardware.
 
 ## Develop
 
