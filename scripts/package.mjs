@@ -10,6 +10,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { notices } from './notices.mjs';
+
 const root = fileURLToPath(new URL('..', import.meta.url));
 const output = join(root, 'npm');
 const source = join(root, 'packages/spectrum');
@@ -43,6 +45,7 @@ function pack(name, content, fill) {
 
 function packBinary() {
   const name = `${manifest.name}-${target}`;
+  const thirdParty = notices(target);
   return pack(name, {
     name,
     version,
@@ -53,11 +56,12 @@ function packBinary() {
     bugs: manifest.bugs,
     os: [os],
     cpu: [cpu],
-    files: [binary],
+    files: [binary, ...Object.keys(thirdParty)],
     publishConfig: manifest.publishConfig
   }, folder => {
     copyFileSync(resolve(options.binary ?? join(root, 'target/release', binary)), join(folder, binary));
     chmodSync(join(folder, binary), 0o755);
+    Object.entries(thirdParty).forEach(([file, text]) => writeFileSync(join(folder, file), text));
     writeFileSync(join(folder, 'README.md'), `# ${name}\n\nThe ${target} binary of [${manifest.name}](https://www.npmjs.com/package/${manifest.name}). `
       + 'Install that package instead, it brings the right binary for your platform.\n');
   });

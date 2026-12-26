@@ -254,4 +254,4 @@ the steps for a release in [Releasing](docs/releasing.md).
 
 ## License
 
-[MIT](https://github.com/openassert/spectrum/blob/main/LICENSE)
+[MIT](https://github.com/openassert/spectrum/blob/main/LICENSE). The packages with the binaries also contain the licences of the libraries that are compiled into them.
