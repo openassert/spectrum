@@ -2,9 +2,12 @@
 // slot its own copy of project modules by carrying the slot in the module URL.
 import { readFileSync } from 'node:fs';
 import { enableCompileCache, registerHooks } from 'node:module';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-enableCompileCache();
+// Next to the manifest, in the project. Node's default is a folder in the system's temporary
+// directory, which other users of the machine may be able to create first and fill with their code.
+enableCompileCache(process.env.NODE_COMPILE_CACHE || join(dirname(process.env.SPECTRUM_MANIFEST), 'compile-cache'));
 
 const manifest = JSON.parse(readFileSync(process.env.SPECTRUM_MANIFEST, 'utf8'));
 const modules = new Map();

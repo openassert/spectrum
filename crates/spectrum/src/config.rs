@@ -118,6 +118,8 @@ pub struct Config {
     pub processes: Option<usize>,
     pub timeout: u64,
     pub expect_timeout: u64,
+    /// Bytes a response may have, also once it is decompressed. 0 means no limit.
+    pub max_response_size: u64,
     pub retries: u32,
     pub grep: Option<String>,
     pub grep_invert: Option<String>,
@@ -163,6 +165,7 @@ impl Default for Config {
             processes: None,
             timeout: 30_000,
             expect_timeout: 5_000,
+            max_response_size: 100 * 1024 * 1024,
             retries: 0,
             grep: None,
             grep_invert: None,

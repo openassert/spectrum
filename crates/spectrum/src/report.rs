@@ -279,9 +279,59 @@ fn tail(tests: &[Test], stats: &Stats) -> Option<(f64, Vec<String>)> {
 }
 
 fn indent(text: &str, width: usize) {
-    for line in text.trim_end().lines() {
+    for line in printable(text.trim_end(), on_ci()).lines() {
         println!("{:width$}{line}", "");
     }
+}
+
+/// Whether what we print is searched for commands, by GitHub Actions or Azure Pipelines.
+pub fn on_ci() -> bool {
+    ["GITHUB_ACTIONS", "TF_BUILD"].iter().any(|name| std::env::var_os(name).is_some())
+}
+
+/// Text that may come from a server, made safe to print. Colors stay. Other control characters
+/// could rewrite the screen, and on CI a line could be taken for a command.
+pub fn printable(text: &str, on_ci: bool) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut colored = false;
+    let mut rest = text;
+    while let Some(char) = rest.chars().next() {
+        let length = if char == '\x1b' { color_length(rest) } else { None };
+        if let Some(length) = length {
+            colored = true;
+            clean.push_str(&rest[..length]);
+            rest = &rest[length..];
+            continue;
+        }
+        if !char.is_control() || matches!(char, '\n' | '\t') {
+            clean.push(char);
+        }
+        rest = &rest[char.len_utf8()..];
+    }
+    if colored {
+        clean.push_str("\x1b[0m");
+    }
+    if on_ci { without_commands(&clean) } else { clean }
+}
+
+/// The length of the color sequence that the text starts with, such as `ESC [ 1 ; 31 m`.
+fn color_length(text: &str) -> Option<usize> {
+    let codes = text.strip_prefix("\x1b[")?;
+    let end = codes.find(|char: char| !char.is_ascii_digit() && !matches!(char, ';' | ':'))?;
+    codes[end..].starts_with('m').then_some("\x1b[".len() + end + 1)
+}
+
+/// An invisible space breaks up the markers `::command::`, `##[command]` and `##vso[command]`.
+fn without_commands(text: &str) -> String {
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let line = line.replace("##[", "#\u{200b}#[").replace("##vso[", "#\u{200b}#vso[");
+            let start = line.len() - line.trim_start().len();
+            if line[start..].starts_with("::") { format!("{}:\u{200b}{}", &line[..start], &line[start + 1..]) } else { line }
+        })
+        .collect();
+    lines.join("\n")
 }
 
 pub fn totals(tests: &[Test]) -> Totals {
@@ -373,6 +423,25 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_text_keeps_colors_but_controls_nothing() {
+        assert_eq!(printable("a\tb\n\x1b[1;31mred", false), "a\tb\n\x1b[1;31mred\x1b[0m");
+        assert_eq!(printable("\x1b]0;title\x07 \x1b[2J\rover\u{9b}2J é", false), "]0;title [2Jover2J é");
+        assert_eq!(printable("\x1b[", false), "[");
+        assert_eq!(printable("\x1b[31", false), "[31");
+        assert_eq!(printable("::error::x", false), "::error::x");
+    }
+
+    #[test]
+    fn printed_text_holds_no_commands_on_ci() {
+        for text in ["::error::x", "a\n  ::error::x", "\r::error::x", ":\r:error::x"] {
+            assert!(!printable(text, true).lines().any(|line| line.trim_start().starts_with("::")), "{text:?}");
+        }
+        assert!(!printable("a ##[error]x", true).contains("##["));
+        assert!(!printable("a ##vso[task.x]y", true).contains("##vso["));
+        assert_eq!(printable("std::fmt", true), "std::fmt");
+    }
 
     #[test]
     fn a_quick_run_does_not_hide_that_a_test_can_be_slow() {

@@ -811,15 +811,19 @@ pub fn cache_dir(root: &Path) -> PathBuf {
     if modules.is_dir() { modules.join(".cache/spectrum") } else { root.join(".spectrum") }
 }
 
-/// The JavaScript half of the runner: from the project's installation, or next to a dev build.
+/// The JavaScript half of the runner: from the project's installation, or next to a debug build.
+/// Released binaries must not look at the path they were built in, which anyone may own elsewhere.
 fn runtime_dir(root: &Path) -> Result<PathBuf> {
     let configured = std::env::var_os("SPECTRUM_RUNTIME").map(PathBuf::from);
     let installed = root.ancestors().map(|directory| directory.join("node_modules").join(PACKAGE).join("dist"));
-    let development = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/spectrum/dist");
+    #[cfg(debug_assertions)]
+    let development = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/spectrum/dist"));
+    #[cfg(not(debug_assertions))]
+    let development: Option<PathBuf> = None;
     configured
         .into_iter()
         .chain(installed)
-        .chain([development])
+        .chain(development)
         .find_map(|path| dunce::canonicalize(path).ok().filter(|path| path.join("host.js").exists()))
         .with_context(|| format!("Cannot find the {PACKAGE} package. Install it in this project."))
 }

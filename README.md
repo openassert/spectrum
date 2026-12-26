@@ -97,6 +97,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `concurrency` | 64 | Tests running at once, over all processes |
 | `processes` | one per 24 tests, at most one per core | Node processes |
 | `timeout`, `expectTimeout` | 30000, 5000 | Milliseconds for a test and for `expect.poll` |
+| `maxResponseSize` | 104857600 | Bytes a response may have, also once decompressed. 0 for no limit. Can be set per request as well |
 | `retries` | 0 | Extra attempts for a failed test |
 | `grep`, `grepInvert` | | Filter by file, title and tags |
 | `limits` | | Cap how many matching tests run at once |
@@ -196,12 +197,18 @@ lets existing specs run without edits:
 
 There are no browser fixtures, projects or traces.
 
+When a redirect leads to another origin, only harmless headers such as `accept` and `content-type` go along. Any other
+header, from `extraHTTPHeaders` or from the call, could be a credential. If the other origin needs them, use
+`maxRedirects: 0` and send the second request yourself.
+
 ## What is not isolated
 
 Concurrent tests share a process, so these are shared too:
 
 - The working directory and changes to built-in prototypes
 - State inside packages from `node_modules`
+- Connections of `fetch` and of other HTTP clients. If one test sets `NODE_TLS_REJECT_UNAUTHORIZED=0`, others may reuse its
+  unverified connections. The `request` fixture keeps them apart.
 - The CPU: a test that computes for a second delays its neighbours. Mark such tests as `exclusive`.
 
 ## Benchmark

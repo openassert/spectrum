@@ -16,6 +16,7 @@ export interface Config {
   reporter: { name: string; path: string; options: unknown }[];
   timeout: number;
   expectTimeout: number;
+  maxResponseSize: number;
   retries: number;
   grep: string | null;
   grepInvert: string | null;

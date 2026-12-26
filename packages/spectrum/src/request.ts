@@ -1,8 +1,10 @@
 // HTTP client for tests. All contexts of a process share one pool of connections, so opening a
 // context per call costs nothing.
+import { constants } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
+import { isIP } from 'node:net';
 import { basename } from 'node:path';
 import type { ReadStream } from 'node:fs';
 import { promisify } from 'node:util';
@@ -20,6 +22,8 @@ export interface ContextOptions {
   ignoreHTTPSErrors?: boolean;
   timeout?: number;
   maxRedirects?: number;
+  /** Bytes a response may have, also once it is decompressed. 0 means no limit. */
+  maxResponseSize?: number;
   failOnStatusCode?: boolean;
 }
 
@@ -32,27 +36,34 @@ export interface RequestOptions {
   multipart?: Record<string, Primitive | FilePayload | ReadStream> | FormData;
   timeout?: number;
   maxRedirects?: number;
+  /** Bytes the response may have, also once it is decompressed. 0 means no limit. */
+  maxResponseSize?: number;
   failOnStatusCode?: boolean;
   ignoreHTTPSErrors?: boolean;
 }
 
 const DEFAULT_TIMEOUT = 30_000;
 const MAX_REDIRECTS = 20;
+/** What a request may still carry to another origin. Any other header could be a credential. */
+const HARMLESS_HEADERS = new Set(['accept', 'accept-encoding', 'accept-language', 'content-language', 'content-type', 'user-agent']);
 const agents = {
   http: new http.Agent({ keepAlive: true, maxSockets: Infinity, maxFreeSockets: 1024 }),
-  https: new https.Agent({ keepAlive: true, maxSockets: Infinity, maxFreeSockets: 1024 }),
+  // Explicit, because Node would otherwise decide by the environment of whoever opens the connection.
+  https: new https.Agent({ keepAlive: true, maxSockets: Infinity, maxFreeSockets: 1024, rejectUnauthorized: true }),
   insecure: new https.Agent({ keepAlive: true, maxSockets: Infinity, maxFreeSockets: 1024, rejectUnauthorized: false })
 };
-const decoders: Record<string, (input: Buffer) => Promise<Buffer>> = {
-  gzip: promisify(zlib.gunzip),
-  'x-gzip': promisify(zlib.gunzip),
-  deflate: promisify(zlib.inflate),
-  br: promisify(zlib.brotliDecompress),
-  zstd: promisify(zlib.zstdDecompress)
-};
+// A map, because servers choose the key and an object would also answer to `constructor`.
+const decoders = new Map<string, (input: Buffer, options: { maxOutputLength?: number }) => Promise<Buffer>>([
+  ['gzip', promisify<Buffer, zlib.ZlibOptions, Buffer>(zlib.gunzip)],
+  ['x-gzip', promisify<Buffer, zlib.ZlibOptions, Buffer>(zlib.gunzip)],
+  ['deflate', promisify<Buffer, zlib.ZlibOptions, Buffer>(zlib.inflate)],
+  ['br', promisify<Buffer, zlib.BrotliOptions, Buffer>(zlib.brotliDecompress)],
+  ['zstd', promisify<Buffer, zlib.ZstdOptions, Buffer>(zlib.zstdDecompress)]
+]);
 
 let overloadStatuses = new Set<number>();
 let onOverload = () => {};
+let defaultMaxResponseSize = 0;
 export let requestCount = 0;
 
 export function configureRequests(statuses: number[], report: () => void): void {
@@ -60,7 +71,19 @@ export function configureRequests(statuses: number[], report: () => void): void 
   onOverload = report;
 }
 
+export function configureResponseSize(limit: number): void {
+  defaultMaxResponseSize = limit;
+}
+
 interface Cookie { name: string; value: string; domain: string; hostOnly: boolean; path: string; secure: boolean; expires: number }
+
+/**
+ * False for addresses and for names like `com` or `localhost`, whose subdomains belong to different sites.
+ * Longer names of that kind, such as `co.uk`, are not recognised. That would take the public suffix list.
+ */
+function hasSubdomains(domain: string, { hostname }: URL): boolean {
+  return isIP(hostname.replace(/^\[|\]$/g, '')) === 0 && domain.replace(/\.$/, '').includes('.');
+}
 
 class CookieJar {
   private cookies: Cookie[] = [];
@@ -76,9 +99,12 @@ class CookieJar {
         const at = attribute.indexOf('=');
         return at < 0 ? [attribute.toLowerCase(), ''] : [attribute.slice(0, at).toLowerCase(), attribute.slice(at + 1)];
       }));
-      const domain = settings.get('domain')?.replace(/^\./, '').toLowerCase();
-      if (domain && url.hostname !== domain && !url.hostname.endsWith(`.${domain}`)) {
+      let domain = settings.get('domain')?.replace(/^\./, '').toLowerCase();
+      if (domain && url.hostname !== domain && (!url.hostname.endsWith(`.${domain}`) || !hasSubdomains(domain, url))) {
         continue;
+      }
+      if (domain && !hasSubdomains(domain, url)) {
+        domain = undefined;
       }
       const maxAge = settings.get('max-age');
       const cookie: Cookie = {
@@ -237,9 +263,10 @@ function isJson(text: string): boolean {
   }
 }
 
-interface Exchange { url: URL; method: string; headers: Record<string, string>; body?: Buffer; insecure: boolean; signal: AbortSignal }
+interface Exchange { url: URL; method: string; headers: Record<string, string>; body?: Buffer; insecure: boolean; maxSize: number; signal: AbortSignal }
 
-function exchange({ url, method, headers, body, insecure, signal }: Exchange): Promise<{ message: http.IncomingMessage; content: Buffer }> {
+function exchange(options: Exchange): Promise<{ message: http.IncomingMessage; content: Buffer }> {
+  const { url, method, headers, body, insecure, maxSize, signal } = options;
   requestCount += 1;
   return new Promise((resolve, reject) => {
     const secure = url.protocol === 'https:';
@@ -250,7 +277,7 @@ function exchange({ url, method, headers, body, insecure, signal }: Exchange): P
     request.on('error', error => {
       // The server may close an idle connection just as we reuse it. Nothing was processed then.
       if (request.reusedSocket && !signal.aborted && (error as NodeJS.ErrnoException).code === 'ECONNRESET' && !answered) {
-        exchange({ url, method, headers, body, insecure, signal }).then(resolve, reject);
+        exchange(options).then(resolve, reject);
       } else {
         reject(error);
       }
@@ -258,13 +285,27 @@ function exchange({ url, method, headers, body, insecure, signal }: Exchange): P
     request.on('response', message => {
       answered = true;
       const chunks: Buffer[] = [];
-      message.on('data', chunk => chunks.push(chunk));
+      let size = 0;
+      const tooLarge = () => new Error(`The response is larger than ${maxSize} bytes. Raise maxResponseSize if that is expected.`);
+      message.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (maxSize > 0 && size > maxSize) {
+          reject(tooLarge());
+          message.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
       message.on('error', reject);
       message.on('end', () => {
         const content = Buffer.concat(chunks);
-        const decode = decoders[message.headers['content-encoding']?.toLowerCase() ?? ''];
+        const decode = decoders.get(message.headers['content-encoding']?.toLowerCase() ?? '');
         if (decode && content.length > 0) {
-          decode(content).then(decoded => resolve({ message, content: decoded }), reject);
+          // Decompression stops at the limit, so a small response cannot fill the memory.
+          decode(content, maxSize > 0 ? { maxOutputLength: maxSize } : {}).then(
+            decoded => resolve({ message, content: decoded }),
+            error => reject((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE' ? tooLarge() : error)
+          );
         } else {
           resolve({ message, content });
         }
@@ -377,14 +418,16 @@ export class RequestContext {
     }
     const ownCookies = headers.cookie;
     const maxRedirects = options.maxRedirects ?? this.options.maxRedirects ?? MAX_REDIRECTS;
-    const insecure = options.ignoreHTTPSErrors ?? this.options.ignoreHTTPSErrors ?? false;
+    // The variable may be set for this slot only, so it decides which connections the request may share.
+    const insecure = (options.ignoreHTTPSErrors ?? this.options.ignoreHTTPSErrors ?? false) || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0';
+    const maxSize = Math.min(options.maxResponseSize ?? this.options.maxResponseSize ?? defaultMaxResponseSize, constants.MAX_LENGTH);
 
     for (let redirects = 0; ; redirects += 1) {
       const cookie = ownCookies ?? this.cookies.header(url);
       const { cookie: _, ...rest } = headers;
       headers = cookie ? { ...rest, cookie } : rest;
       const length: Record<string, string> = body || !['GET', 'HEAD'].includes(method) ? { 'content-length': String(body?.length ?? 0) } : {};
-      const { message, content } = await exchange({ url, method, headers: { ...headers, ...length }, body, insecure, signal });
+      const { message, content } = await exchange({ url, method, headers: { ...headers, ...length }, body, insecure, maxSize, signal });
       this.cookies.store(url, message.headers['set-cookie'] ?? []);
       const { statusCode = 0, headers: { location } } = message;
       if (![301, 302, 303, 307, 308].includes(statusCode) || !location || maxRedirects === 0) {
@@ -400,8 +443,8 @@ export class RequestContext {
         delete headers['content-type'];
       }
       if (target.origin !== url.origin) {
-        // Credentials were meant for the first host only.
-        delete headers.authorization;
+        // Credentials were meant for the first host only, and they come in headers of any name.
+        headers = Object.fromEntries(Object.entries(headers).filter(([name]) => HARMLESS_HEADERS.has(name)));
         if (ownCookies) {
           throw new Error(`Refusing to forward an explicit Cookie header to ${target.origin}. Use maxRedirects: 0 and handle the redirect.`);
         }

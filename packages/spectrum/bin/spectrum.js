@@ -15,7 +15,11 @@ function findBinary() {
   try {
     return createRequire(import.meta.url).resolve(`${platform}/${file}`);
   } catch {
-    // A checkout of the repository has a local build instead of a platform package.
+    // A checkout of the repository has a local build instead of a platform package. In an
+    // installation the same path would lead to an unrelated package that is called `target`.
+    if (import.meta.url.includes('/node_modules/')) {
+      return undefined;
+    }
     const local = fileURLToPath(new URL(`../../../target/release/${file}`, import.meta.url));
     return existsSync(local) ? local : undefined;
   }

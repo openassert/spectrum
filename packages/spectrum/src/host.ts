@@ -16,7 +16,7 @@ import { startGlobalHost } from './global-host.ts';
 import { installHelpers } from './helpers.ts';
 import { collect, FileSuite } from './registry.ts';
 import { startReporterHost } from './reporter-host.ts';
-import { configureRequests, requestCount } from './request.ts';
+import { configureRequests, configureResponseSize, requestCount } from './request.ts';
 import { stopWorkerFixtures, UnitRunner } from './runner.ts';
 
 interface Manifest { root: string; config: Config; globals: string[] }
@@ -30,6 +30,7 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
   configureErrors({ modules, root: manifest.root });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);
+  configureResponseSize(manifest.config.maxResponseSize);
   if (process.env.SPECTRUM_ROLE === 'global') {
     startGlobalHost(manifest);
   } else if (process.env.SPECTRUM_ROLE === 'reporters') {

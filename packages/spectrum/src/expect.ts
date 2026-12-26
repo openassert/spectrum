@@ -50,12 +50,18 @@ function settle(run: () => unknown, settings: Settings): unknown {
   }
 }
 
+/** The address without what may be secret: credentials and the query. */
+function publicAddress(address: string): string {
+  const { origin, pathname, search } = new URL(address);
+  return `${origin}${pathname}${search ? '?…' : ''}`;
+}
+
 const builtinMatchers: Record<string, CustomMatcher> = {
   toBeOK(received) {
     const response = received as ApiResponse;
     return {
       pass: response.ok(),
-      message: () => `Expected ${response.url()} ${response.ok() ? 'not ' : ''}to answer with a 2xx status, but got ${response.status()} ${response.statusText()}\n\n${response.preview()}`
+      message: () => `Expected ${publicAddress(response.url())} ${response.ok() ? 'not ' : ''}to answer with a 2xx status, but got ${response.status()} ${response.statusText()}\n\n${response.preview()}`
     };
   }
 };
