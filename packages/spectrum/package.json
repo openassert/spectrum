@@ -1,5 +1,5 @@
 {
-  "name": "spectrum",
+  "name": "@openassert/spectrum",
   "version": "0.0.1",
   "private": true,
   "description": "A fast, concurrent API test runner",
@@ -18,6 +18,9 @@
     "bin",
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "rm -rf dist && tsc",
     "typecheck": "tsc --noEmit"

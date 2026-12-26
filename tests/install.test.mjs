@@ -9,11 +9,13 @@ import { project } from './support.mjs';
 
 const packages = execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/package.mjs', import.meta.url))], { encoding: 'utf8' })
   .trim().split('\n');
-const local = Object.fromEntries(packages.map(path => [basename(path).replace(/-\d[^-]*\.tgz$/, ''), `file:${path}`]));
+const local = Object.fromEntries(packages.map(path => [
+  basename(path).replace(/-\d[^-]*\.tgz$/, '').replace('openassert-', '@openassert/'), `file:${path}`
+]));
 const [platform] = Object.keys(local);
 
 const spec = `
-  import { test as base, expect, type APIRequestContext } from 'spectrum';
+  import { test as base, expect, type APIRequestContext } from '@openassert/spectrum';
   const test = base.extend<{ api: APIRequestContext; user: string }, { pool: number }>({
     pool: [async ({}, use) => { await use(1); }, { scope: 'worker' }],
     user: ['someone', { option: true }],
@@ -37,10 +39,10 @@ for (const [manager, install] of Object.entries({
       // Overrides keep the platform package local too, as it is not in a registry.
       'package.json': JSON.stringify({
         name: 'consumer', private: true, type: 'module', scripts: { test: 'spectrum', types: 'tsc' },
-        devDependencies: { spectrum: local.spectrum, typescript: '^6.0.2', '@types/node': '^26.6.12' },
+        devDependencies: { '@openassert/spectrum': local['@openassert/spectrum'], typescript: '^6.0.2', '@types/node': '^26.6.12' },
         overrides: { [platform]: local[platform] }
       }),
-      'pnpm-workspace.yaml': `overrides:\n  ${platform}: ${local[platform]}\n`,
+      'pnpm-workspace.yaml': `overrides:\n  '${platform}': '${local[platform]}'\n`,
       'tsconfig.json': JSON.stringify({
         compilerOptions: { module: 'esnext', moduleResolution: 'bundler', target: 'es2024', strict: true, noEmit: true, types: ['node'] },
         include: ['*.ts']

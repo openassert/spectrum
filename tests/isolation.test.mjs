@@ -20,7 +20,7 @@ test('state that specs usually share stays separate between concurrent tests', {
       import { Context } from './context';
       export const client = { set: (id: string) => { Context.get().current = id; Context.cookies = [id]; }, get: () => [Context.get().current, ...Context.cookies] };`,
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       import { client } from './src/client';
       declare global { var assets: { forms: string[] }; }
       ${sleep}
@@ -48,7 +48,7 @@ test('modules listed as shared exist once per process', async t => {
     'src/shared.ts': `export const seen = new Set<string>();`,
     'src/own.ts': `export const seen = new Set<string>();`,
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       import { seen as shared } from './src/shared';
       import { seen as own } from './src/own';
       for (const name of ['a', 'b', 'c', 'd']) {
@@ -67,7 +67,7 @@ test('every test has its own environment variables', async t => {
   const root = project(t, {
     'a.spec.ts': `
       import { execFileSync } from 'node:child_process';
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       ${sleep}
       for (let index = 0; index < 40; index += 1) {
         test('test ' + index, async () => {
@@ -96,7 +96,7 @@ test('preloaded modules run once per process, and slots start from what they set
   const root = project(t, {
     'setup/env.ts': `process.env.LOADED = String(Number(process.env.LOADED ?? 0) + 1); (globalThis as any).ready = true;`,
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       if (process.env.LOADED !== '1') throw new Error('not preloaded');
       const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
       for (let index = 0; index < 6; index += 1) {
@@ -115,7 +115,7 @@ test('preloaded modules run once per process, and slots start from what they set
 test('a failed test leaves no state behind for the next one', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       let runs = 0;
       test('dirty', () => { runs += 1; (globalThis as any).leftover = 1; throw new Error('boom'); });
       test('clean', () => { expect(runs).toBe(0); expect((globalThis as any).leftover).toBeUndefined(); });`
@@ -137,7 +137,7 @@ test('TypeScript features and imports of real projects work', async t => {
     'src/lib/old.cjs': `module.exports = { old: true };`,
     'src/lib/lazy.ts': `export const lazy = import.meta.url;`,
     'a.spec.ts': `
-      import { expect, test } from 'spectrum';
+      import { expect, test } from '@openassert/spectrum';
       import { Kind, OnlyType, Size } from '@lib/kind';
       import Thing from '@lib/index-dir';
       import data from '@lib/data.json';
@@ -172,7 +172,7 @@ test('modules imported by a computed path are compiled when they are included', 
     'data/one.data.ts': `export enum Kind { One = 'one' } export const state = { hits: 0 };`,
     'a.spec.ts': `
       import { join } from 'node:path';
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       for (const name of ['a', 'b', 'c']) {
         test(name, async () => {
           const { Kind, state } = await import(join(import.meta.dirname, 'data', 'one.data.ts'));
@@ -198,7 +198,7 @@ test('specs written for another runner work through an alias', async t => {
       const test = base.extend<{ n: number }>({ n: [1, { option: true }] });
       test.use({ n: 2 });
       test('aliased', async ({ n }, info) => { await note('from a package'); expect(info.attachments[0].body.toString()).toBe('from a package'); let response: APIResponse | undefined; expect(n).toBe(2); expect(await request.newContext()).toBeDefined(); });`
-  }, { alias: { '@playwright/test': 'spectrum' } });
+  }, { alias: { '@playwright/test': '@openassert/spectrum' } });
   const { code, output } = await run(root);
   assert.equal(code, 0, output);
 });

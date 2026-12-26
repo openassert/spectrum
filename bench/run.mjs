@@ -43,7 +43,7 @@ test('test ${index}', async () => {
   }
   writeFileSync(join(generated, 'playwright.config.ts'), "export default { testDir: './specs', fullyParallel: true, reporter: 'json', timeout: 60_000 };\n");
   writeFileSync(join(generated, 'spectrum.config.json'), JSON.stringify({
-    testDir: 'specs', timeout: 60000, alias: { '@playwright/test': 'spectrum' }
+    testDir: 'specs', timeout: 60000, alias: { '@playwright/test': '@openassert/spectrum' }
   }));
 }
 

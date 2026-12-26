@@ -5,7 +5,7 @@ A fast, concurrent API test runner. The core is written in Rust, the tests are w
 > **Prototype.** The runner works and is tested, but nothing is published yet and the API may change.
 
 ```ts
-import { expect, test } from 'spectrum';
+import { expect, test } from '@openassert/spectrum';
 
 test('creates an item', async ({ request }) => {
   const response = await request.post('/items', { data: { name: 'first' } });
@@ -56,8 +56,9 @@ pnpm build
 pnpm package
 ```
 
-This writes two tarballs to `npm/`: `spectrum` and the binary for your platform. Install both with npm or pnpm, then run
-`npx spectrum` or `pnpm spectrum`.
+This writes two tarballs to `npm/`: `@openassert/spectrum` and the binary for your platform. Install both with npm or pnpm,
+then run `npx spectrum` or `pnpm spectrum` in that project. Without installing it first, `npx spectrum` would download an
+unrelated package of that name.
 
 ## Use
 
@@ -112,7 +113,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 `globalSetup` runs once before any spec file is loaded, so specs can declare tests from data that it creates.
 
 ```ts
-import type { GlobalConfig } from 'spectrum';
+import type { GlobalConfig } from '@openassert/spectrum';
 
 export default async function setup(config: GlobalConfig) {
   const server = await startServer();
@@ -134,7 +135,7 @@ export default async function setup(config: GlobalConfig) {
 `config.defer(files, promise)` holds back only the spec files that need some data. All other tests start at once.
 
 ```ts
-import type { GlobalConfig } from 'spectrum';
+import type { GlobalConfig } from '@openassert/spectrum';
 
 export default function setup(config: GlobalConfig) {
   config.defer('tests/reports/**/*.spec.ts', createReports());
@@ -153,7 +154,7 @@ Reporters for Playwright work here as well. `reporter` takes files and packages,
 ```
 
 ```ts
-import type { Reporter, TestCase, TestResult } from 'spectrum';
+import type { Reporter, TestCase, TestResult } from '@openassert/spectrum';
 
 export default class Slowest implements Reporter {
   onTestEnd(test: TestCase, result: TestResult) {
@@ -185,7 +186,7 @@ worker fixtures, `test.use`, `test.step`, `testInfo`, `request`, and `expect` wi
 lets existing specs run without edits:
 
 ```json
-{ "alias": { "@playwright/test": "spectrum" } }
+{ "alias": { "@playwright/test": "@openassert/spectrum" } }
 ```
 
 There are no browser fixtures, projects or traces.

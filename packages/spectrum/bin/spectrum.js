@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const file = process.platform === 'win32' ? 'spectrum.exe' : 'spectrum';
-const platform = `spectrum-${process.platform}-${process.arch}`;
+const platform = `@openassert/spectrum-${process.platform}-${process.arch}`;
 
 function findBinary() {
   if (process.env.SPECTRUM_BINARY) {

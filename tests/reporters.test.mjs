@@ -83,7 +83,7 @@ test('a reporter sees the same as in Playwright', async t => {
   const around = events => events.filter(({ event }) => !event.startsWith('test') && event !== 'step');
 
   const ours = project(t, files, {
-    testDir: 'specs', concurrency: 1, retries: 1, timeout: 9000, alias: { '@playwright/test': 'spectrum' }, reporter: [['./reports/recorder.ts', { file: 'ours' }]]
+    testDir: 'specs', concurrency: 1, retries: 1, timeout: 9000, alias: { '@playwright/test': '@openassert/spectrum' }, reporter: [['./reports/recorder.ts', { file: 'ours' }]]
   });
   const { code, output } = await run(ours);
   assert.equal(code, 1, output);
@@ -108,7 +108,7 @@ test('a reporter sees the same as in Playwright', async t => {
 });
 
 const simple = body => `import { appendFileSync, readFileSync, existsSync } from 'node:fs';
-  import type { FullResult, Reporter, Suite, TestCase, TestError, TestResult } from 'spectrum';
+  import type { FullResult, Reporter, Suite, TestCase, TestError, TestResult } from '@openassert/spectrum';
   const log = (text: string) => appendFileSync('log', text + '\\n');
   const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
   export default class Mine implements Reporter { ${body} }`;
@@ -116,7 +116,7 @@ const logOf = root => (existsSync(join(root, 'log')) ? readFileSync(join(root, '
 
 test('reporters fit in between setup, late files and teardown', async t => {
   const root = project(t, {
-    'setup.ts': `import { appendFileSync, writeFileSync } from 'node:fs'; import type { GlobalConfig } from 'spectrum';
+    'setup.ts': `import { appendFileSync, writeFileSync } from 'node:fs'; import type { GlobalConfig } from '@openassert/spectrum';
       export default (config: GlobalConfig) => {
         process.env.FROM_SETUP = 'yes'; appendFileSync('log', 'setup\\n');
         config.defer('late.spec.ts', new Promise(resolve => setTimeout(resolve, 300)));
@@ -128,8 +128,8 @@ test('reporters fit in between setup, late files and teardown', async t => {
       async onTestEnd(test: TestCase, result: TestResult) { await sleep(200); log('written ' + test.title + ' ' + (result.duration < 200)); }
       onError(error: TestError) { log('error ' + error.message!.split('\\n').join(' | ')); }
       async onEnd({ status }: FullResult) { await sleep(100); log('end ' + status); }`),
-    'a.spec.ts': `import { test } from 'spectrum'; test('early', () => {});`,
-    'late.spec.ts': `import { test } from 'spectrum'; test('late', () => {});`
+    'a.spec.ts': `import { test } from '@openassert/spectrum'; test('early', () => {});`,
+    'late.spec.ts': `import { test } from '@openassert/spectrum'; test('late', () => {});`
   }, { globalSetup: 'setup.ts', reporter: ['./reporter.ts'] });
   const { code, output } = await run(root);
   assert.equal(code, 1, output);
@@ -145,7 +145,7 @@ test('a broken or slow reporter does not disturb the run', async t => {
     'blocks.ts': simple(`onTestBegin() { const end = Date.now() + 40; while (Date.now() < end); } onTestEnd() { log('seen'); }`),
     'node_modules/installed/package.json': '{ "name": "installed", "main": "index.cjs" }',
     'node_modules/installed/index.cjs': `module.exports = class { constructor(options) { this.options = options; } onEnd() { console.log('installed says ' + this.options.word); } };`,
-    'a.spec.ts': `import { test } from 'spectrum';
+    'a.spec.ts': `import { test } from '@openassert/spectrum';
       for (let index = 0; index < 40; index += 1) test('t' + index, async () => { await new Promise(resolve => setTimeout(resolve, 20)); });`
   }, { reporter: ['./throws.ts', ['installed', { word: 'hello' }], ['./blocks.ts']], concurrency: 10 });
   const { code, output, report } = await run(root, ['--quiet']);
@@ -161,7 +161,7 @@ test('a broken or slow reporter does not disturb the run', async t => {
 });
 
 test('reporters can decide the result, and none runs unnoticed when it is broken', async t => {
-  const spec = `import { test } from 'spectrum'; import { appendFileSync } from 'node:fs'; test('runs', () => { appendFileSync('log', 'test\\n'); });`;
+  const spec = `import { test } from '@openassert/spectrum'; import { appendFileSync } from 'node:fs'; test('runs', () => { appendFileSync('log', 'test\\n'); });`;
   const veto = project(t, { 'reporter.ts': simple(`async onEnd() { return { status: 'failed' as const }; }`), 'a.spec.ts': spec }, { reporter: ['./reporter.ts'] });
   assert.equal((await run(veto)).code, 1);
 
@@ -189,7 +189,7 @@ test('lost processes, broken files and interrupts reach reporters', async t => {
     onEnd({ status }: FullResult) { log(status); }`);
   const crash = project(t, {
     'reporter.ts': reporter,
-    'a.spec.ts': `import { test } from 'spectrum'; test('crash', async () => { process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); });`,
+    'a.spec.ts': `import { test } from '@openassert/spectrum'; test('crash', async () => { process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); });`,
     'b.spec.ts': `throw new Error('broken');`
   }, { reporter: ['./reporter.ts'] });
   await run(crash);
@@ -197,7 +197,7 @@ test('lost processes, broken files and interrupts reach reporters', async t => {
 
   const stopped = project(t, {
     'reporter.ts': reporter,
-    'a.spec.ts': `import { test } from 'spectrum'; for (const name of ['a', 'b']) test(name, () => new Promise(resolve => setTimeout(resolve, 400)));`
+    'a.spec.ts': `import { test } from '@openassert/spectrum'; for (const name of ['a', 'b']) test(name, () => new Promise(resolve => setTimeout(resolve, 400)));`
   }, { reporter: ['./reporter.ts'], concurrency: 1 });
   const { code } = await run(stopped, [], {
     onStart: async child => {

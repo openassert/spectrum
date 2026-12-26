@@ -3,14 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "cargo build --release && pnpm --filter spectrum build",
-    "typecheck": "pnpm --filter spectrum typecheck",
+    "build": "cargo build --release && pnpm --filter @openassert/spectrum build",
+    "typecheck": "pnpm --filter @openassert/spectrum typecheck",
     "test": "cargo test && pnpm build && node --test --test-timeout=60000 'tests/*.test.mjs'",
     "package": "node scripts/package.mjs",
     "bench": "node bench/run.mjs"
   },
   "devDependencies": {
-    "spectrum": "workspace:*"
+    "@openassert/spectrum": "workspace:*"
   },
   "engines": {
     "node": ">=24"

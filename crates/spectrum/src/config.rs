@@ -125,7 +125,7 @@ pub struct Config {
     /// Tests matching this expression run alone in a separate process (CPU-heavy work).
     pub exclusive: Option<String>,
     pub backoff: Backoff,
-    /// Import specifiers to replace. The value `spectrum` means the runner's own API.
+    /// Import specifiers to replace. The value `@openassert/spectrum` means the runner's own API.
     pub alias: BTreeMap<String, String>,
     /// Modules that are only imported by a computed path, which the compiler cannot follow.
     pub include: Vec<String>,

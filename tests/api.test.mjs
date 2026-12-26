@@ -6,7 +6,7 @@ import { lineOf, project, run } from './support.mjs';
 test('fixtures, hooks and overrides run in order', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test as base, expect } from 'spectrum';
+      import { test as base, expect } from '@openassert/spectrum';
       const log: string[] = [];
       const test = base.extend<{ user: string; form: string; domain: string; fields: string[]; watch: void }, { pool: string }>({
         domain: ['form', { option: true }],
@@ -38,7 +38,7 @@ test('fixtures, hooks and overrides run in order', async t => {
 test('one-time hooks run once around their suite, also with concurrency', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       test.describe('suite', () => {
         const log: string[] = [];
         test.beforeAll(() => { log.push('beforeAll'); });
@@ -63,7 +63,7 @@ test('one-time hooks run once around their suite, also with concurrency', async 
 test('modifiers, details and selection', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       test.skip('declared skip', () => {});
       test('skip inside', () => { test.skip(true, 'why'); throw new Error('unreachable'); });
       test('expected failure', () => { test.fail(); throw new Error('known bug'); });
@@ -90,7 +90,7 @@ test('modifiers, details and selection', async t => {
 test('test info can skip, and knows tags from titles', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       test('info skip', ({}, info) => { info.skip(false); info.skip(true, 'why'); throw new Error('unreachable'); });
       test('info fail', ({}, info) => { info.fail(); throw new Error('known'); });
       test('info slow', ({}, info) => { const { timeout } = info; info.slow(); expect(info.timeout).toBe(timeout * 3); });
@@ -112,7 +112,7 @@ test('test info can skip, and knows tags from titles', async t => {
 test('the summary names tests that kept the run open', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test } from 'spectrum';
+      import { test } from '@openassert/spectrum';
       const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
       test('very long', () => sleep(3600));
       for (let index = 0; index < 20; index += 1) test('short ' + index, () => sleep(50));`
@@ -124,7 +124,7 @@ test('the summary names tests that kept the run open', async t => {
 test('assertions', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect as base } from 'spectrum';
+      import { test, expect as base } from '@openassert/spectrum';
       const expect = base.extend({ toBeEven(received: number) { return { pass: received % 2 === 0, message: () => received + ' is odd' }; } });
       test('matchers', async () => {
         expect({ a: 1, b: [1, 2] }).toMatchObject({ a: expect.any(Number), b: expect.arrayContaining([2]) });

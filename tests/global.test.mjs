@@ -8,7 +8,7 @@ import { project, run } from './support.mjs';
 const head = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const log = (text: string) => appendFileSync('log', text + ' ');\n`;
-const passing = `import { test } from 'spectrum';\n${head}test('runs', () => { log('test'); });`;
+const passing = `import { test } from '@openassert/spectrum';\n${head}test('runs', () => { log('test'); });`;
 const hooks = { globalSetup: 'setup.ts', globalTeardown: 'teardown.ts' };
 const logOf = root => (existsSync(join(root, 'log')) ? readFileSync(join(root, 'log'), 'utf8').trim() : '');
 
@@ -24,7 +24,7 @@ test('functions run around the tests and can keep a server running', async t => 
       }`,
     'setup.ts': `${head}
       import type { AddressInfo } from 'node:net';
-      import { request, type GlobalConfig } from 'spectrum';
+      import { request, type GlobalConfig } from '@openassert/spectrum';
       import { serve } from '@lib/server';
       export default async function setup(config: GlobalConfig) {
         const server = await serve();
@@ -38,7 +38,7 @@ test('functions run around the tests and can keep a server running', async t => 
       }`,
     'teardown.ts': `${head} export default () => { log('teardown'); };`,
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       ${head}
       for (const name of JSON.parse(readFileSync('cases.json', 'utf8'))) {
         test(name, async ({ request }) => {
@@ -62,7 +62,7 @@ test('plain scripts are waited for, even when nothing is awaited', async t => {
       class Setup { async initializer() { await sleep(150); process.env.READY = 'yes'; log('setup:' + process.argv[1].endsWith('setup.ts')); } }
       (async () => { await new Setup().initializer(); })();`,
     'teardown.ts': `${head} sleep(50).then(() => { log('teardown'); process.exit(0); });`,
-    'a.spec.ts': `import { test, expect } from 'spectrum';\n${head}test('runs', () => { expect(process.env.READY).toBe('yes'); log('test'); });`
+    'a.spec.ts': `import { test, expect } from '@openassert/spectrum';\n${head}test('runs', () => { expect(process.env.READY).toBe('yes'); log('test'); });`
   }, hooks);
   const { code, output } = await run(root);
   assert.equal(code, 0, output);
@@ -114,7 +114,7 @@ test('the teardown runs when tests or files fail, and its own failure counts', a
 test('files can wait for data while other tests already run', async t => {
   const files = {
     'setup.ts': `${head}
-      import type { GlobalConfig } from 'spectrum';
+      import type { GlobalConfig } from '@openassert/spectrum';
       export default (config: GlobalConfig) => {
         const prepare = async (name: string, ms: number) => { await sleep(ms); writeFileSync(name + '.json', JSON.stringify([name + ' 1', name + ' 2'])); log(name); };
         config.defer('data/one*.spec.ts', prepare('one', 200));
@@ -126,7 +126,7 @@ test('files can wait for data while other tests already run', async t => {
       };`,
     'a.spec.ts': passing.replace("log('test')", "log('early')"),
     ...Object.fromEntries([['one', 'one'], ['two', 'two'], ['both', 'three'], ['broken', 'one']].map(([file, data]) => [`data/${file}.spec.ts`, `
-      import { test } from 'spectrum'; import { readFileSync } from 'node:fs';
+      import { test } from '@openassert/spectrum'; import { readFileSync } from 'node:fs';
       for (const name of JSON.parse(readFileSync('${data}.json', 'utf8'))) test(name, () => {});`]))
   };
   const root = project(t, files, { globalSetup: 'setup.ts' });
@@ -173,7 +173,7 @@ test('interrupts still lead to a teardown', { skip: process.platform === 'win32'
   const files = {
     'setup.ts': `${head} export default async () => { log('begin'); await sleep(300); log('setup'); return () => log('returned'); };`,
     'teardown.ts': `${head} export default () => log('teardown');`,
-    'a.spec.ts': `import { test } from 'spectrum';\n${head}for (const name of ['a', 'b']) test(name, async () => { log(name); await sleep(300); log('done'); });`
+    'a.spec.ts': `import { test } from '@openassert/spectrum';\n${head}for (const name of ['a', 'b']) test(name, async () => { log(name); await sleep(300); log('done'); });`
   };
   const during = project(t, files, { ...hooks, concurrency: 1 });
   const early = await run(during, [], interruptAfter(during, 'begin'));

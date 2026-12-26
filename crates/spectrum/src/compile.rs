@@ -27,6 +27,9 @@ use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 use rayon::prelude::*;
 use serde::Serialize;
 
+/// What spec files import.
+pub const PACKAGE: &str = "@openassert/spectrum";
+
 #[derive(Debug, Default, Serialize)]
 pub struct Module {
     pub code: String,
@@ -203,7 +206,7 @@ impl<'c> Compiler<'c> {
 
     fn resolve(&self, from: &Path, specifier: &str) -> Option<PathBuf> {
         let specifier = self.alias.get(specifier).map_or(specifier, String::as_str);
-        if specifier == "spectrum" {
+        if specifier == PACKAGE {
             return Some(self.runtime_entry.clone());
         }
         if specifier.starts_with("node:") || specifier.starts_with("data:") {

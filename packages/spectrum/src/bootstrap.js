@@ -14,7 +14,7 @@ for (const [path, module] of Object.entries(manifest.modules)) {
 }
 
 // Packages that extend another runner have to work with this one, just like the project's own code.
-const ownNames = new Set(Object.entries(manifest.config.alias).filter(([, target]) => target === 'spectrum').map(([name]) => name));
+const ownNames = new Set(Object.entries(manifest.config.alias).filter(([, target]) => target === '@openassert/spectrum').map(([name]) => name));
 const ownEntry = new URL('./index.js', import.meta.url).href;
 
 const split = url => {

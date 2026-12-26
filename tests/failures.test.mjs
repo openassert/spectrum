@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { backend, project, run } from './support.mjs';
 
-const head = `import { test, expect } from 'spectrum';\nimport { appendFileSync } from 'node:fs';\nconst sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));\n`;
+const head = `import { test, expect } from '@openassert/spectrum';\nimport { appendFileSync } from 'node:fs';\nconst sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));\n`;
 
 test('failures point at the TypeScript source', async t => {
   const root = project(t, {

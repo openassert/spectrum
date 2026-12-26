@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::{
-    compile::{Compiler, Module},
+    compile::{Compiler, Module, PACKAGE},
     config::{Cli, Config},
     discover,
     global::{Environment, GlobalHooks},
@@ -814,14 +814,14 @@ pub fn cache_dir(root: &Path) -> PathBuf {
 /// The JavaScript half of the runner: from the project's installation, or next to a dev build.
 fn runtime_dir(root: &Path) -> Result<PathBuf> {
     let configured = std::env::var_os("SPECTRUM_RUNTIME").map(PathBuf::from);
-    let installed = root.ancestors().map(|directory| directory.join("node_modules/spectrum/dist"));
+    let installed = root.ancestors().map(|directory| directory.join("node_modules").join(PACKAGE).join("dist"));
     let development = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/spectrum/dist");
     configured
         .into_iter()
         .chain(installed)
         .chain([development])
         .find_map(|path| std::fs::canonicalize(path).ok().filter(|path| path.join("host.js").exists()))
-        .context("Cannot find the `spectrum` package. Install it in this project.")
+        .with_context(|| format!("Cannot find the {PACKAGE} package. Install it in this project."))
 }
 
 struct RemoveOnDrop(PathBuf);

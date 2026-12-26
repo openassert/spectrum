@@ -23,7 +23,7 @@ test('the HTTP client covers what API tests send and read', async t => {
   });
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect, request as api } from 'spectrum';
+      import { test, expect, request as api } from '@openassert/spectrum';
       test('json, params and headers', async ({ request }) => {
         const response = await request.post('/echo?a=1', { data: { x: [1] }, params: { b: 'two words', c: 3 }, headers: { 'X-Own': 'yes' } });
         await expect(response).toBeOK();
@@ -90,7 +90,7 @@ test('limits cap matching tests only', async t => {
   const url = await backend(t, (request, response) => (request.url === '/user' ? users : others).hold(40, () => response.end('{}')));
   const root = project(t, {
     'a.spec.ts': `
-      import { test } from 'spectrum';
+      import { test } from '@openassert/spectrum';
       for (let i = 0; i < 20; i += 1) test('user ' + i, { tag: '@users' }, async ({ request }) => { await request.get('${url}/user'); });
       for (let i = 0; i < 60; i += 1) test('other ' + i, async ({ request }) => { await request.get('${url}/other'); });`
   }, { concurrency: 20, processes: 2, limits: [{ grep: '@users', max: 3 }] });
@@ -103,7 +103,7 @@ test('limits cap matching tests only', async t => {
 test('exclusive tests run in a process of their own, one at a time', async t => {
   const root = project(t, {
     'a.spec.ts': `
-      import { test, expect } from 'spectrum';
+      import { test, expect } from '@openassert/spectrum';
       const state = (process as any).marks ??= { running: 0, other: 0 };
       for (let i = 0; i < 3; i += 1) test('heavy ' + i, { tag: '@cpu' }, async () => {
         expect(++state.running).toBe(1); await new Promise(r => setTimeout(r, 30)); state.running -= 1; expect(state.other).toBe(0);
@@ -128,7 +128,7 @@ test('concurrency drops while the backend is overloaded', async t => {
     }, 40);
   });
   const spec = `
-    import { test, expect } from 'spectrum';
+    import { test, expect } from '@openassert/spectrum';
     for (let i = 0; i < 400; i += 1) test('t' + i, async ({ request }) => { for (let k = 0; k < 5; k += 1) await request.get('${url}/'); });`;
   const adaptive = await run(project(t, { 'a.spec.ts': spec }, { concurrency: 60, processes: 2 }));
   const withBackoff = rejected;

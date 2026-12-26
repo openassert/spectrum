@@ -8,18 +8,18 @@ importers:
 
   .:
     devDependencies:
-      spectrum:
+      '@openassert/spectrum':
         specifier: workspace:*
         version: link:packages/spectrum
 
   bench:
     devDependencies:
+      '@openassert/spectrum':
+        specifier: workspace:*
+        version: link:../packages/spectrum
       '@playwright/test':
         specifier: 1.61.1
         version: 1.61.1
-      spectrum:
-        specifier: workspace:*
-        version: link:../packages/spectrum
 
   packages/spectrum:
     dependencies:
