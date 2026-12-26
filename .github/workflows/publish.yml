@@ -1,0 +1,55 @@
+name: Publish to npm
+
+# Uploads the packages that "Build all platforms" made for this commit. They become public only
+# after a maintainer approves them on npmjs.com. The steps for a release are in docs/releasing.md.
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Dry run, only check the packages and upload nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: publish
+
+jobs:
+  publish:
+    # npm trusts this file by its name, so renaming it stops releases until npm's settings are changed too.
+    if: github.triggering_actor == 'ridvan' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # To find the workflow runs for this commit and download the packages
+      actions: read
+      # To sign in to npm without a stored token
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Download the packages for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed() {
+            gh run list --workflow "$1" --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[].databaseId'
+          }
+          if [ -z "$(passed ci.yml)" ]; then
+            echo "::error::CI has not passed for this commit"
+            exit 1
+          fi
+          build=$(passed build.yml)
+          if [ -z "$build" ]; then
+            echo "::error::Run \"Build all platforms\" for this commit first"
+            exit 1
+          fi
+          gh run download "$build" --name npm-packages --dir npm
+      - run: node scripts/publish.mjs ${{ inputs.dry-run && ' ' || '--stage' }}

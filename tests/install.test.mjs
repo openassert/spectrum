@@ -1,18 +1,24 @@
-// Installs the packed tarballs the way a user would, then type-checks and runs a spec.
+// Installs the packages from a registry the way a user would, then type-checks and runs a spec.
+// SPECTRUM_PACKAGES names a folder with finished tarballs. Without it, the local build is packed.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { basename } from 'node:path';
-import { test } from 'node:test';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { registry } from './registry.mjs';
 import { project } from './support.mjs';
 
-const packages = execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/package.mjs', import.meta.url))], { encoding: 'utf8' })
-  .trim().split('\n');
-const local = Object.fromEntries(packages.map(path => [
-  basename(path).replace(/-\d[^-]*\.tgz$/, '').replace('openassert-', '@openassert/'), `file:${path}`
-]));
-const [platform] = Object.keys(local);
+if (!process.env.SPECTRUM_PACKAGES) {
+  execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/package.mjs', import.meta.url))]);
+}
+const tarballs = resolve(process.env.SPECTRUM_PACKAGES ?? fileURLToPath(new URL('../npm', import.meta.url)));
+
+// Both managers keep packages by name and version, and these change without a new version.
+const cache = mkdtempSync(join(tmpdir(), 'spectrum-cache-'));
+after(() => rmSync(cache, { recursive: true, force: true, maxRetries: 5 }));
 
 const spec = `
   import { test as base, expect, type APIRequestContext } from '@openassert/spectrum';
@@ -31,33 +37,33 @@ const spec = `
   });`;
 
 for (const [manager, install] of Object.entries({
-  npm: ['install', '--no-audit', '--no-fund'],
-  pnpm: ['install', '--prefer-offline', '--no-frozen-lockfile']
+  npm: ['install', '--no-audit', '--no-fund', `--cache=${join(cache, 'npm')}`],
+  pnpm: ['install', '--no-frozen-lockfile', `--store-dir=${join(cache, 'pnpm')}`, `--cache-dir=${join(cache, 'pnpm-cache')}`]
 })) {
-  test(`a project that installs with ${manager} can type-check and run specs`, t => {
+  test(`a project that installs with ${manager} can type-check and run specs`, async t => {
+    const { address, versions } = await registry(t, tarballs);
     const root = project(t, {
-      // Overrides keep the platform package local too, as it is not in a registry.
+      '.npmrc': `@openassert:registry=${address}\n`,
       'package.json': JSON.stringify({
         name: 'consumer', private: true, type: 'module', scripts: { test: 'spectrum', types: 'tsc' },
-        devDependencies: { '@openassert/spectrum': local['@openassert/spectrum'], typescript: '^6.0.2', '@types/node': '^26.6.12' },
-        overrides: { [platform]: local[platform] }
+        devDependencies: { '@openassert/spectrum': versions['@openassert/spectrum'], typescript: '^6.0.2', '@types/node': '^26.6.12' }
       }),
-      'pnpm-workspace.yaml': `overrides:\n  '${platform}': '${local[platform]}'\n`,
       'tsconfig.json': JSON.stringify({
         compilerOptions: { module: 'esnext', moduleResolution: 'bundler', target: 'es2024', strict: true, noEmit: true, types: ['node'] },
         include: ['*.ts']
       }),
       'a.spec.ts': spec
     });
-    const execute = (...args) => {
-      const { status, stdout, stderr, error } = spawnSync(manager, args, {
-        cwd: root, encoding: 'utf8', timeout: 50_000, shell: process.platform === 'win32', env: { ...process.env, CI: '1', NO_COLOR: '1' }
-      });
-      assert.equal(status, 0, `${manager} ${args.join(' ')}\n${error ?? ''}${stdout}${stderr}`);
-      return stdout;
-    };
-    execute(...install);
-    execute('run', 'types');
-    assert.match(execute('run', 'test'), /1 passed/);
+    // Not the synchronous variant, because the registry has to answer meanwhile.
+    const execute = (...args) => new Promise((done, fail) => {
+      execFile(manager, args, {
+        cwd: root, encoding: 'utf8', timeout: 100_000, shell: process.platform === 'win32', env: { ...process.env, CI: '1', NO_COLOR: '1' }
+      }, (error, stdout, stderr) => (
+        error ? fail(new Error(`${manager} ${args.join(' ')}\n${error.message}\n${stdout}${stderr}`)) : done(stdout)
+      ));
+    });
+    await execute(...install);
+    await execute('run', 'types');
+    assert.match(await execute('run', 'test'), /1 passed/);
   });
 }
