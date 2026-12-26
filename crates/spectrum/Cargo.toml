@@ -9,6 +9,7 @@ description = "A fast, concurrent API test runner"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
+dunce = "1.0.5"
 getrandom = "0.4.4"
 globset = "0.4.22"
 ignore = "0.4.35"

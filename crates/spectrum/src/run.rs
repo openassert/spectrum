@@ -794,7 +794,7 @@ fn deferred_files(root: &Path, files: &[PathBuf], work: &[Deferred]) -> Result<B
     let mut waiting: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
     for Deferred { id, files: patterns } in work {
         let (absolute, relative): (Vec<_>, Vec<_>) = patterns.iter().cloned().partition(|pattern| Path::new(pattern).is_absolute());
-        let absolute: HashSet<PathBuf> = absolute.iter().filter_map(|path| std::fs::canonicalize(path).ok()).collect();
+        let absolute: HashSet<PathBuf> = absolute.iter().filter_map(|path| dunce::canonicalize(path).ok()).collect();
         let relative = discover::glob_set(&relative)?;
         for (index, file) in files.iter().enumerate() {
             if absolute.contains(file) || file.strip_prefix(root).is_ok_and(|path| relative.is_match(path)) {
@@ -820,7 +820,7 @@ fn runtime_dir(root: &Path) -> Result<PathBuf> {
         .into_iter()
         .chain(installed)
         .chain([development])
-        .find_map(|path| std::fs::canonicalize(path).ok().filter(|path| path.join("host.js").exists()))
+        .find_map(|path| dunce::canonicalize(path).ok().filter(|path| path.join("host.js").exists()))
         .with_context(|| format!("Cannot find the {PACKAGE} package. Install it in this project."))
 }
 

@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 import { connectToParent } from './connection.ts';
 import type { Connection } from './connection.ts';
+import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
 import { currentScope, isolateEnvironment, isolateGlobals, runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
@@ -66,6 +67,7 @@ class Host {
     });
     isolateGlobals(manifest.globals);
     isolateEnvironment();
+    isolateChildProcesses();
     const { backoff } = this.config;
     configureRequests(backoff.enabled ? backoff.statuses : [], () => this.send({ t: 'pushback' }));
   }

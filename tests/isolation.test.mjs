@@ -92,6 +92,38 @@ test('every test has its own environment variables', async t => {
   assert.equal(code, 0, output);
 });
 
+test('programs started by a test see its environment', async t => {
+  const root = project(t, {
+    'print.cjs': `console.log(process.env.TARGET); if (process.send) process.send(process.env.TARGET);`,
+    'a.spec.ts': `
+      import childProcess, { exec, execFile, execFileSync, execSync, fork, spawn, spawnSync } from 'node:child_process';
+      import { promisify } from 'node:util';
+      import { test, expect } from '@openassert/spectrum';
+      const node = process.execPath;
+      const line = 'node print.cjs';
+      const text = (child: any) => new Promise(resolve => child.stdout.on('data', (data: Buffer) => resolve(data.toString().trim())));
+      for (const own of ['one', 'two', 'three']) {
+        test(own, async () => {
+          process.env.TARGET = own;
+          expect(execFileSync(node, ['print.cjs'], { encoding: 'utf8' }).trim()).toBe(own);
+          expect(execFileSync(node, ['print.cjs']).toString().trim()).toBe(own);
+          expect(execSync(line).toString().trim()).toBe(own);
+          expect(spawnSync(node, ['print.cjs']).stdout.toString().trim()).toBe(own);
+          expect(await text(spawn(node, ['print.cjs']))).toBe(own);
+          expect(await text(childProcess.spawn(node, ['print.cjs'], { cwd: '.' }))).toBe(own);
+          expect((await promisify(exec)(line)).stdout.trim()).toBe(own);
+          expect((await promisify(execFile)(node, ['print.cjs'])).stdout.trim()).toBe(own);
+          expect(await new Promise(resolve => exec(line, (_, out) => resolve(out.trim())))).toBe(own);
+          expect(await new Promise(resolve => execFile(node, ['print.cjs'], (_, out) => resolve(out.trim())))).toBe(own);
+          expect(await new Promise(resolve => fork('print.cjs', { silent: true }).on('message', resolve))).toBe(own);
+          expect(execFileSync(node, ['print.cjs'], { env: { ...process.env, TARGET: 'given' } }).toString().trim()).toBe('given');
+        });
+      }`
+  });
+  const { code, output } = await run(root, [], { env: { TARGET: 'default' } });
+  assert.equal(code, 0, output);
+});
+
 test('preloaded modules run once per process, and slots start from what they set', async t => {
   const root = project(t, {
     'setup/env.ts': `process.env.LOADED = String(Number(process.env.LOADED ?? 0) + 1); (globalThis as any).ready = true;`,

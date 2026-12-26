@@ -199,7 +199,7 @@ impl<'c> Compiler<'c> {
     pub fn entry(&self, name: &str) -> Option<PathBuf> {
         let path = self.root.join(name);
         if path.is_file() {
-            return std::fs::canonicalize(path).ok();
+            return dunce::canonicalize(path).ok();
         }
         Some(self.resolver.resolve(self.root, name).ok()?.into_path_buf())
     }

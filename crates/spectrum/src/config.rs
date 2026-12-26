@@ -188,7 +188,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load(cli: &Cli) -> Result<(PathBuf, Self)> {
-        let root = std::fs::canonicalize(&cli.root)
+        let root = dunce::canonicalize(&cli.root)
             .with_context(|| format!("Root {} does not exist", cli.root.display()))?;
         let file = root.join(cli.config.as_deref().unwrap_or(Path::new("spectrum.config.json")));
         let mut config = if file.exists() {
@@ -221,13 +221,13 @@ impl Config {
             bail!("Limit for {:?} must allow at least one test", limit.grep);
         }
         config.backoff.min = config.backoff.min.clamp(1, config.concurrency);
-        config.test_dir = std::fs::canonicalize(root.join(&config.test_dir))
+        config.test_dir = dunce::canonicalize(root.join(&config.test_dir))
             .with_context(|| format!("testDir {} does not exist", config.test_dir.display()))?;
         let setup = config.global_setup.iter_mut().map(|path| ("globalSetup", path));
         let teardown = config.global_teardown.iter_mut().map(|path| ("globalTeardown", path));
         let preload = config.preload.iter_mut().map(|path| ("preload", path));
         for (name, path) in setup.chain(teardown).chain(preload) {
-            *path = std::fs::canonicalize(root.join(&*path))
+            *path = dunce::canonicalize(root.join(&*path))
                 .with_context(|| format!("{name} {} does not exist", path.display()))?;
         }
         config.output_dir = root.join(&config.output_dir);
