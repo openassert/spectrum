@@ -7,7 +7,7 @@
 
 A fast, concurrent API test runner. The core is written in Rust, the tests are written in TypeScript.
 
-> **Prototype.** The runner works and is tested, but nothing is published yet and the API may change.
+> **Early version.** The runner works and is tested, but the API may still change.
 
 ```ts
 import { expect, test } from '@openassert/spectrum';
@@ -52,18 +52,13 @@ Sharing a process has a price: see [what is not isolated](#what-is-not-isolated)
 
 ## Install
 
-spectrum will be an npm package with prebuilt binaries, so that you do not need Rust. Until it is published, build it from
-this repository, which needs Node 24, pnpm and Rust:
-
 ```sh
-pnpm install
-pnpm build
-pnpm package
+pnpm add --save-dev @openassert/spectrum
+pnpm spectrum
 ```
 
-This writes two tarballs to `npm/`: `@openassert/spectrum` and the binary for your platform. Install both with npm or pnpm,
-then run `npx spectrum` or `pnpm spectrum` in that project. Without installing it first, `npx spectrum` would download an
-unrelated package of that name.
+This needs Node 24 or newer. The package brings a prebuilt binary for Linux (x64, arm64), macOS (Apple Silicon, Intel) or
+Windows (x64), so you do not need Rust.
 
 ## Use
 
@@ -235,14 +230,19 @@ measure it on your own hardware.
 
 ## Develop
 
+You need Node 24, pnpm and Rust.
+
 ```sh
+pnpm install
 pnpm test       # Rust unit tests, then end-to-end tests, then real npm and pnpm installs
 pnpm typecheck
 pnpm bench
+pnpm package    # installable tarballs for your platform, in npm/
 ```
 
 Every push to `main` and every pull request is tested on Linux. The *Build all platforms* workflow builds the npm packages
-for Linux, macOS and Windows. It runs for version tags or by hand, and does not publish anything.
+for Linux, macOS and Windows, and installs them on each. It is started by hand and does not publish anything. Maintainers find
+the steps for a release in [Releasing](docs/releasing.md).
 
 | Path | Content |
 |---|---|
@@ -250,3 +250,8 @@ for Linux, macOS and Windows. It runs for version tags or by hand, and does not 
 | `packages/spectrum` | The npm package: test API, fixtures, assertions, HTTP client |
 | `tests` | End-to-end tests that run the real command |
 | `bench` | The benchmark above |
+| `scripts` | Packaging, versions and publishing |
+
+## License
+
+[MIT](https://github.com/openassert/spectrum/blob/main/LICENSE)

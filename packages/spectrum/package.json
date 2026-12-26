@@ -2,7 +2,27 @@
   "name": "@openassert/spectrum",
   "version": "0.0.1",
   "private": true,
-  "description": "A fast, concurrent API test runner",
+  "description": "Fast, concurrent API test runner with a Rust core and tests in TypeScript",
+  "keywords": [
+    "api",
+    "api-testing",
+    "http",
+    "integration-testing",
+    "playwright",
+    "rust",
+    "test",
+    "test-runner",
+    "testing",
+    "typescript"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/openassert/spectrum#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openassert/spectrum.git",
+    "directory": "packages/spectrum"
+  },
+  "bugs": "https://github.com/openassert/spectrum/issues",
   "type": "module",
   "bin": {
     "spectrum": "./bin/spectrum.js"
