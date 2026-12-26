@@ -1,4 +1,9 @@
-# spectrum
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="spectrum" width="420">
+  </picture>
+</h1>
 
 A fast, concurrent API test runner. The core is written in Rust, the tests are written in TypeScript.
 
