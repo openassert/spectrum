@@ -234,6 +234,9 @@ pnpm typecheck
 pnpm bench
 ```
 
+Every push to `main` and every pull request is tested on Linux. The *Build all platforms* workflow builds the npm packages
+for Linux, macOS and Windows. It runs for version tags or by hand, and does not publish anything.
+
 | Path | Content |
 |---|---|
 | `crates/spectrum` | Command line, compiler, scheduler, reports |
