@@ -64,7 +64,10 @@ npm only trusts a workflow for packages that already exist. The first version is
    done
    ```
 
-7. In the settings of each package on npmjs.com, choose **Require two-factor authentication and disallow tokens**.
+7. Run **Publish to npm** again with **Dry run** checked. Use the same commit you released. The workflow should report
+   that all six packages are already published. This lets npm check the workflow's identity for each package without
+   uploading anything. On npmjs.com, check that **Settings → Trusted Publisher** shows **Valid** for each package.
+8. In the settings of each package on npmjs.com, choose **Require two-factor authentication and disallow tokens**.
 
 ## When something is wrong
 

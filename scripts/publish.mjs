@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { dryRun } from './dry-run.mjs';
 import { readTarballs } from './tarballs.mjs';
 
 const { values: options } = parseArgs({ options: { stage: { type: 'boolean' } } });
@@ -33,11 +34,15 @@ for (const { path, manifest } of packages) {
 }
 
 // The main package comes last, so that the binaries it asks for are there before it.
-for (const { path } of [...platforms, main]) {
-  execFileSync('npm', [
-    'stage', 'publish', path, '--access', 'public', '--tag', version.includes('-') ? 'next' : 'latest', ...options.stage ? [] : ['--dry-run']
-  ], { stdio: 'inherit' });
+const release = [...platforms, main].map(({ path, manifest }) => ({
+  manifest,
+  args: ['stage', 'publish', path, '--access', 'public', '--tag', version.includes('-') ? 'next' : 'latest']
+}));
+if (options.stage) {
+  for (const { args } of release) {
+    execFileSync('npm', args, { stdio: 'inherit' });
+  }
+  console.log(`\nUploaded ${packages.length} packages. Nothing is public until you approve them on npmjs.com, ${name} last.`);
+} else {
+  dryRun(release);
 }
-console.log(options.stage
-  ? `\nUploaded ${packages.length} packages. Nothing is public until you approve them on npmjs.com, ${name} last.`
-  : `\nDry run: ${packages.length} packages are ready, nothing was uploaded.`);
