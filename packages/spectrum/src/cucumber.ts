@@ -160,6 +160,8 @@ export class Library {
   defaultTimeout?: number;
   wrapper?: (code: Code, options?: any) => Code;
   parallelRule?: ParallelRule;
+  /** Whether to note where each step is defined, for messages. */
+  places = true;
   /** How often something else than a step was defined. */
   others = 0;
   /** Imports by path, which run once. */
@@ -210,7 +212,7 @@ export const defineStep: DefineStep = function step(pattern: string | RegExp, ..
     // Arguments are checked against the original function.
     Object.defineProperty(wrapped, 'length', { value: code.length, configurable: true });
   }
-  const definition: StepDefinition = { pattern, key, code: wrapped, timeout: options.timeout, frame: callerFrame(step) };
+  const definition: StepDefinition = { pattern, key, code: wrapped, timeout: options.timeout, frame: target.places ? callerFrame(step) : undefined };
   target.steps.push(definition);
   target.stepsByKey.set(key, [...target.stepsByKey.get(key) ?? [], definition]);
 };

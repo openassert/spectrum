@@ -46,6 +46,8 @@ pub struct Module {
     pub kind: Kind,
     /// The body of a function, which receives everything that connects the module to others. JSON as it is.
     pub code: String,
+    /// Only needed for errors, so it is not part of what every process reads.
+    #[serde(skip)]
     pub map: String,
     /// Import specifier to absolute path. Anything missing here is left to Node.
     pub imports: BTreeMap<String, PathBuf>,

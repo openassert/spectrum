@@ -46,6 +46,8 @@ struct Manifest<'a> {
     config: &'a Config,
     globals: &'a std::collections::BTreeSet<String>,
     modules: &'a BTreeMap<PathBuf, Module>,
+    /// The file with the source maps.
+    maps: &'a Path,
 }
 
 struct Runner<'a> {
@@ -144,14 +146,21 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let work = cache_dir(&root);
     std::fs::create_dir_all(&work)?;
     let manifest = work.join(format!("manifest-{}.json", std::process::id()));
-    let _cleanup = RemoveOnDrop(manifest.clone());
+    let maps = manifest.with_extension("maps.json");
+    let _cleanup = [RemoveOnDrop(manifest.clone()), RemoveOnDrop(maps.clone())];
     let content = Manifest {
         root: &root,
         config: &config,
         globals: &graph.globals,
         modules: &graph.modules,
+        maps: &maps,
     };
-    std::fs::write(&manifest, serde_json::to_vec(&content)?).context("Cannot write the manifest")?;
+    let sources: BTreeMap<&PathBuf, &str> = graph.modules.iter().map(|(path, module)| (path, module.map.as_str())).collect();
+    let (written, maps_written) = rayon::join(
+        || std::fs::write(&manifest, serde_json::to_vec(&content)?),
+        || std::fs::write(&maps, serde_json::to_vec(&sources)?),
+    );
+    written.and(maps_written).context("Cannot write the manifest")?;
 
     let interrupts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&interrupts);

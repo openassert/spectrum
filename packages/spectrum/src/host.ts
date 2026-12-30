@@ -22,7 +22,7 @@ import { configureRequests, configureResponseSize, requestCount } from './reques
 import { stopWorkerFixtures, UnitRunner } from './runner.ts';
 import type { Scenario } from './scenario-runner.ts';
 
-interface Manifest { root: string; config: Config; globals: string[] }
+interface Manifest { root: string; config: Config; globals: string[]; maps: string }
 interface Load { t: 'load'; run: number | null; file: number; path: string; slot: number }
 interface Run { t: 'run'; run: number; path: string; slot: number; tests: number[]; retry: number; serial: boolean }
 interface ListSupport { t: 'support'; files: string[] }
@@ -36,7 +36,7 @@ const HEARTBEAT = 500;
 
 export function start(manifest: Manifest, modules: Map<string, CompiledModule>): void {
   configureModules({ modules, runPackage });
-  configureErrors({ modules, root: manifest.root });
+  configureErrors({ modules, root: manifest.root, maps: manifest.maps });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);
   configureResponseSize(manifest.config.maxResponseSize);
@@ -235,6 +235,7 @@ class Host {
       // On a slot of its own, since scenarios only load the files they need.
       const { index } = this.slots[0];
       const coordinator = { index, ...freshState(index, this.config) };
+      coordinator.library.places = false;
       const support = await describeSupport(coordinator, files);
       this.coordinator = support.ruled ? coordinator : undefined;
       this.send({ t: 'support', support });

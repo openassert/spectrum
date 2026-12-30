@@ -24,11 +24,13 @@ export class SkipError extends Error {}
 
 let modules = new Map<string, CompiledModule>();
 let root = '';
+let mapFile = '';
+let mapSources: Record<string, string> | undefined;
 let runtime = { url: '', path: '' };
 const maps = new Map<string, SourceMap | null>();
 
-export function configureErrors(options: { modules: Map<string, CompiledModule>; root: string }): void {
-  ({ modules, root } = options);
+export function configureErrors(options: { modules: Map<string, CompiledModule>; root: string; maps: string }): void {
+  ({ modules, root, maps: mapFile } = options);
   const url = new URL('.', import.meta.url);
   runtime = { url: url.href, path: fileURLToPath(url) };
 }
@@ -37,7 +39,9 @@ export function configureErrors(options: { modules: Map<string, CompiledModule>;
 function sourceMap(url: string): SourceMap | null {
   let map = maps.get(url);
   if (map === undefined) {
-    const json = modules.get(url)?.map;
+    const module = modules.get(url);
+    mapSources ??= module && JSON.parse(readFileSync(mapFile, 'utf8')) as Record<string, string>;
+    const json = module && mapSources?.[module.path];
     map = json ? new SourceMap(JSON.parse(json)) : null;
     maps.set(url, map);
   }

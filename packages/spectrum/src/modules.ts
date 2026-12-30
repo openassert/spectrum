@@ -10,7 +10,6 @@ export interface CompiledModule {
   path: string;
   /** A function body, for modules in the form that Vite's module runner uses as well. JSON as it is. */
   code: string;
-  map: string;
   /** Import specifier to URL. Anything missing here is left to Node. */
   imports: Map<string, string>;
   shared: boolean;
