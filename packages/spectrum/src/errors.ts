@@ -121,15 +121,39 @@ function originalLine(line: string): string {
 
 const isCall = (line: string): boolean => /^\s*at /.test(line);
 
-/** A stack as Node shows it, message included, with original positions. */
-export const readableStack = (stack: string): string => stack.split('\n').map(line => (isCall(line) ? originalLine(line) : line)).join('\n');
+/** Calls of the runner and of Node itself. */
+const isForeign = (line: string): boolean => /\(?node:/.test(line) || line.includes(runtime.url) || line.includes(runtime.path);
+
+/** An error as text: message, stack with original positions, and what caused it. */
+export function describeError(error: Error): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  for (let each: unknown = error; each !== undefined && each !== null && !seen.has(each) && seen.size < 10;) {
+    seen.add(each);
+    if (!(each instanceof Error)) {
+      parts.push(String(each));
+      break;
+    }
+    const lines = String(each.stack || each.message).split('\n').filter(line => !isCall(line) || !isForeign(line));
+    // From where the runner called the project.
+    if (/^\s+at new Promise \(<anonymous>\)$/.test(lines.at(-1)!)) {
+      lines.pop();
+    }
+    parts.push(lines.map(line => (isCall(line) ? originalLine(line) : line)).join('\n'));
+    each = each.cause;
+  }
+  return parts.join('\nCaused by: ');
+}
 
 /** The calls with original positions, without the runner's and Node's own ones. */
 function originalStack(stack: string): string {
-  return stack.split('\n')
-    .filter(line => isCall(line) && !/\(?node:/.test(line) && !line.includes(runtime.url) && !line.includes(runtime.path))
-    .map(originalLine).join('\n');
+  return stack.split('\n').filter(line => isCall(line) && !isForeign(line)).map(originalLine).join('\n');
 }
+
+/** The line in the original file, if we compiled it. */
+export const locate = ({ url, line, column }: { url: string; line: number; column: number }): number => (
+  originalPosition(url, line, column)?.line ?? line
+);
 
 export function reportError(thrown: unknown): ReportedError {
   if (!(thrown instanceof Error)) {
@@ -145,7 +169,8 @@ export function reportError(thrown: unknown): ReportedError {
   const frames = projectFrames(raw);
   const base = { name: thrown.name || 'Error', message, stack: originalStack(raw) };
   if (frames.length === 0) {
-    const trace = raw.split('\n').filter(isCall).slice(0, 8);
+    // Where the runner itself creates an error, such as a timeout, tells nothing about the project.
+    const trace = raw.includes(runtime.url) ? [] : raw.split('\n').filter(isCall).slice(0, 8);
     return { ...base, snippet: '', stack: base.stack || trace.join('\n'), location: null, position: null };
   }
   const [{ path, line, column }] = frames;

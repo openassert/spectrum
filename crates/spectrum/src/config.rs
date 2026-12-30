@@ -57,6 +57,9 @@ pub struct Cli {
     /// Leave results to the reporters from the config
     #[arg(short, long, conflicts_with = "verbose")]
     pub quiet: bool,
+    /// Succeed when no test is selected
+    #[arg(long)]
+    pub pass_with_no_tests: bool,
 }
 
 /// Caps how many matching tests run at once, for example tests that share a small user pool.
@@ -100,6 +103,10 @@ pub struct Cucumber {
     /// Only retry scenarios that fit this tag expression.
     pub retry_tag_filter: String,
     pub world_parameters: Value,
+    /// Cucumber's own formatters and those written for it: `"name"`, `"name:file"` or `["name", "file"]`.
+    pub format: Vec<Format>,
+    /// Their options, or the path of a module that exports them, for options that JSON cannot express.
+    pub format_options: Value,
 }
 
 impl Default for Cucumber {
@@ -111,7 +118,59 @@ impl Default for Cucumber {
             tags: String::new(),
             retry_tag_filter: String::new(),
             world_parameters: Value::Object(serde_json::Map::new()),
+            format: vec![],
+            format_options: Value::Object(serde_json::Map::new()),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "FormatEntry")]
+pub struct Format {
+    pub name: String,
+    /// The file it writes to, instead of the terminal.
+    pub target: Option<String>,
+    /// Filled in if the name leads to a file. Cucumber's own formatters go before packages of the same name.
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FormatEntry {
+    Text(String),
+    Single((String,)),
+    Pair(String, String),
+}
+
+impl TryFrom<FormatEntry> for Format {
+    type Error = String;
+
+    fn try_from(entry: FormatEntry) -> Result<Self, String> {
+        let (name, target) = match entry {
+            FormatEntry::Single((name,)) => (name, String::new()),
+            FormatEntry::Pair(name, target) => (name, target),
+            FormatEntry::Text(text) => {
+                let problem = || format!("Cannot read the format `{text}`. Put parts that contain a colon in double quotes.");
+                let (name, rest) = format_part(&text).ok_or_else(problem)?;
+                let (target, rest) = match rest.strip_prefix(':') {
+                    Some(rest) => format_part(rest).ok_or_else(problem)?,
+                    None => ("", rest),
+                };
+                if !rest.is_empty() {
+                    return Err(problem());
+                }
+                (name.to_string(), target.to_string())
+            }
+        };
+        Ok(Self { name, target: Some(target).filter(|target| !target.is_empty()), path: None })
+    }
+}
+
+/// The text up to a colon, or in quotes, and what follows.
+fn format_part(text: &str) -> Option<(&str, &str)> {
+    match text.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"'),
+        None => Some(text.split_at(text.find(':').unwrap_or(text.len()))),
     }
 }
 
@@ -184,6 +243,7 @@ pub struct Config {
     pub reporter: Vec<ReporterConfig>,
     /// Leaves results to the reporters.
     pub quiet: bool,
+    pub pass_with_no_tests: bool,
     #[serde(skip_deserializing)]
     pub version: &'static str,
     pub output_dir: PathBuf,
@@ -221,6 +281,7 @@ impl Default for Config {
             global_teardown: None,
             reporter: vec![],
             quiet: false,
+            pass_with_no_tests: false,
             version: env!("CARGO_PKG_VERSION"),
             output_dir: "test-results".into(),
             hang_timeout: 60_000,
@@ -255,6 +316,7 @@ impl Config {
         }
         config.quiet |= cli.quiet;
         config.fail_fast |= cli.fail_fast;
+        config.pass_with_no_tests |= cli.pass_with_no_tests;
         if let Some(tags) = &cli.tags {
             let Some(cucumber) = &mut config.cucumber else { bail!("--tags selects scenarios, but the config has no \"cucumber\" part. Use --grep for tests.") };
             cucumber.tags.clone_from(tags);
@@ -265,6 +327,8 @@ impl Config {
             }
             let own = format!("{}/cucumber", crate::compile::PACKAGE);
             config.alias.entry(crate::cucumber::LIBRARY.into()).or_insert(own);
+            // Two reports in one terminal are hard to read.
+            config.quiet |= !cli.verbose && cucumber.format.iter().any(|format| format.target.is_none());
         }
         config.processes = cli.processes.or(config.processes);
         config.grep = cli.grep.clone().or(config.grep);
@@ -299,5 +363,30 @@ impl Config {
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         let wanted = self.processes.unwrap_or_else(|| self.concurrency.div_ceil(24).min(cores));
         wanted.min(self.concurrency).min(tests.max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn formats_are_read_like_cucumber_does() {
+        for (entry, name, target) in [
+            (json!("summary"), "summary", None),
+            (json!("html:out/report.html"), "html", Some("out/report.html")),
+            (json!(r#""file:///a.js":"C:\out.txt""#), "file:///a.js", Some(r"C:\out.txt")),
+            (json!(r#""C:\a.js""#), r"C:\a.js", None),
+            (json!(["./a.js"]), "./a.js", None),
+            (json!(["./a:b.js", "c:d"]), "./a:b.js", Some("c:d")),
+        ] {
+            let expected = Format { name: name.into(), target: target.map(String::from), path: None };
+            assert_eq!(serde_json::from_value::<Format>(entry.clone()).unwrap(), expected, "{entry}");
+        }
+        for text in ["a:b:c", r#""a"#, r#""a"b"#] {
+            assert!(serde_json::from_value::<Format>(json!(text)).is_err(), "{text}");
+        }
     }
 }

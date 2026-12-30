@@ -101,6 +101,12 @@ pub struct Attempt {
     pub attachments: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_status: Option<Status>,
+    /// Another attempt could not end differently.
+    #[serde(default, skip_serializing)]
+    pub conclusive: bool,
+    /// What happened in each step, for formatters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -135,7 +141,16 @@ pub enum Message {
         error: Option<TestError>,
     },
     /// Only sent when there are reporters.
-    Started { run: u64, ordinal: usize, worker: usize, started_at: f64 },
+    Started {
+        run: u64,
+        ordinal: usize,
+        worker: usize,
+        started_at: f64,
+        /// Of this attempt, for formatters.
+        id: Option<String>,
+    },
+    /// Hooks that ran once for a slot, for formatters.
+    RunHooks { hooks: Value },
     Result { run: u64, ordinal: usize, attempt: Attempt },
     Done { run: u64 },
     /// The backend answered with an overload status.
@@ -153,6 +168,9 @@ pub enum Message {
         deferred: Vec<Deferred>,
         /// The status that reporters settled on.
         status: Option<String>,
+        /// What reporters answer: `load`, `settle` or `end`.
+        #[serde(default)]
+        to: String,
     },
     /// What deferred files were waiting for is there, or will never come.
     Ready { id: usize, error: Option<TestError> },

@@ -14,9 +14,9 @@ use anyhow::{Result, anyhow, bail};
 use rayon::prelude::*;
 use regress::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use self::{expression::Parameters, gherkin::Pickle, matcher::{Definition, Matcher}, tags::Tags};
+use self::{expression::Parameters, gherkin::{Pickle, PickleStep}, matcher::{Definition, Matcher}, tags::Tags};
 use crate::{
     config::Config,
     discover,
@@ -38,11 +38,15 @@ pub struct Support {
     pub always: Vec<usize>,
     /// Whether the project has its own rule for what may run at the same time.
     pub ruled: bool,
+    /// Everything about steps and hooks that formatters may ask for.
+    pub details: Option<Value>,
 }
 
 struct Feature {
     /// Relative to the root.
     path: String,
+    /// The file as it is. Only kept for formatters.
+    source: String,
     /// The whole document as JSON, for hooks.
     document: String,
     pickles: Vec<Pickle>,
@@ -59,6 +63,32 @@ pub struct Suite {
     /// Position of every definition that fits a text, once the definitions are known.
     steps: HashMap<String, Vec<Definition>>,
     always: Vec<String>,
+    details: Option<Value>,
+}
+
+/// What formatters learn before the first scenario starts.
+#[derive(Debug, Serialize)]
+pub struct Overview<'a> {
+    support: &'a Option<Value>,
+    /// Those with selected scenarios.
+    features: Vec<Contents<'a>>,
+    /// In the order of the tests.
+    scenarios: Vec<Place<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct Contents<'a> {
+    path: &'a str,
+    source: &'a str,
+    document: &'a str,
+    pickles: &'a [Pickle],
+}
+
+#[derive(Debug, Serialize)]
+struct Place<'a> {
+    pickle: &'a str,
+    /// Positions of the definitions that match each step.
+    definitions: Vec<Vec<usize>>,
 }
 
 /// A scenario that runs or could start, for the project's own rule.
@@ -107,6 +137,9 @@ impl Suite {
                 let path = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
                 let text = std::fs::read_to_string(file).map_err(|error| format!("{path}: {error}"))?;
                 let mut feature = Feature::parse(path, &text)?;
+                if !cucumber.format.is_empty() {
+                    feature.source = text;
+                }
                 let wanted: Vec<&Vec<u32>> = lines.iter().filter(|(part, _)| file.to_string_lossy().contains(part)).map(|(_, lines)| lines).collect();
                 let everywhere = wanted.iter().any(|lines| lines.is_empty()) || wanted.is_empty();
                 feature.selected = (0..feature.pickles.len())
@@ -133,6 +166,7 @@ impl Suite {
             retried,
             steps: HashMap::new(),
             always: vec![],
+            details: None,
         })
     }
 
@@ -165,7 +199,28 @@ impl Suite {
             })
             .collect::<Result<_>>()?;
         self.always = support.always.iter().map(|&file| self.imports[file].clone()).collect();
+        self.details = support.details;
         Ok(())
+    }
+
+    /// Whether the Node side was asked for what formatters need.
+    pub fn is_described(&self) -> bool {
+        self.details.is_some()
+    }
+
+    /// `tests` are positions of features and of scenarios in them.
+    pub fn overview(&self, tests: impl Iterator<Item = (usize, usize)>) -> Overview<'_> {
+        let features = self.features.iter().filter(|feature| !feature.selected.is_empty());
+        let scenarios = tests.map(|(file, ordinal)| {
+            let pickle = &self.features[file].pickles[ordinal];
+            let positions = |step: &PickleStep| self.steps[&step.text].iter().map(|found| found.position).collect();
+            Place { pickle: &pickle.id, definitions: pickle.steps.iter().map(positions).collect() }
+        });
+        Overview {
+            support: &self.details,
+            features: features.map(|Feature { path, source, document, pickles, .. }| Contents { path, source, document, pickles }).collect(),
+            scenarios: scenarios.collect(),
+        }
     }
 
     /// The selected scenarios of a feature, as tests.
@@ -268,7 +323,7 @@ impl Feature {
         });
         let titles = titles.collect();
         let document = serde_json::to_string(&document).expect("documents always serialize");
-        Ok(Self { path, document, pickles, titles, selected: vec![] })
+        Ok(Self { path, source: String::new(), document, pickles, titles, selected: vec![] })
     }
 
     /// What filters look at: the path, the titles and the tags.
@@ -322,11 +377,11 @@ pub fn is_wanted(path: &Path, filters: &[String]) -> bool {
 pub fn files(root: &Path, config: &Config, filters: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let cucumber = config.cucumber.as_ref().expect("only called for features");
     let mut features = discover::in_order(root, &cucumber.paths)?;
-    if features.is_empty() {
+    if features.is_empty() && !config.pass_with_no_tests {
         bail!("No feature files found for {}", cucumber.paths.join(", "));
     }
     features.retain(|path| is_wanted(path, filters));
-    if features.is_empty() {
+    if features.is_empty() && !config.pass_with_no_tests {
         bail!("No feature file fits {}", filters.join(", "));
     }
     let patterns = [cucumber.require.as_slice(), &cucumber.import].concat();

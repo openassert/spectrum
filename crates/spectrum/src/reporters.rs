@@ -8,13 +8,15 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Result;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
+    cucumber::Overview,
     hosts::{Event, Hosts},
     protocol::{Attempt, Message, TestError},
     report::{Reporter, Test},
@@ -31,8 +33,19 @@ pub struct Reporters {
     /// Until the process is connected.
     unsent: Option<Receiver<Vec<u8>>>,
     interrupts: Arc<AtomicUsize>,
-    begun: bool,
+    /// Whether they know all tests.
+    pub begun: bool,
     stopped: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Begin<'a> {
+    t: &'static str,
+    tests: Vec<Value>,
+    /// Only for formatters.
+    overview: Option<Overview<'a>>,
+    started_at: f64,
 }
 
 /// How the reporters answered.
@@ -51,10 +64,7 @@ impl Reporters {
     }
 
     /// Announces all tests. What was sent before this is held back by the other side.
-    pub fn begin(&mut self, tests: &[Test], names: &[String], default_retries: u32) {
-        if self.begun {
-            return;
-        }
+    pub fn begin(&mut self, tests: &[Test], names: &[String], default_retries: u32, overview: Option<Overview>) {
         self.begun = true;
         let tests: Vec<Value> = tests
             .iter()
@@ -70,15 +80,21 @@ impl Reporters {
                 })
             })
             .collect();
-        self.send(&json!({ "t": "begin", "tests": tests }));
+        let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+        self.send(&Begin { t: "begin", tests, overview, started_at });
     }
 
-    pub fn started(&self, test: usize, retry: u32, worker: usize, started_at: f64) {
-        self.send(&json!({ "t": "start", "test": test, "retry": retry, "worker": worker, "startedAt": started_at }));
+    pub fn started(&self, test: usize, retry: u32, worker: usize, started_at: f64, id: Option<&str>) {
+        self.send(&json!({ "t": "start", "test": test, "retry": retry, "worker": worker, "startedAt": started_at, "id": id }));
     }
 
-    pub fn result(&self, test: usize, retry: u32, attempt: &Attempt) {
-        self.send(&json!({ "t": "result", "test": test, "retry": retry, "attempt": attempt }));
+    pub fn result(&self, test: usize, retry: u32, attempt: &Attempt, retrying: bool) {
+        self.send(&json!({ "t": "result", "test": test, "retry": retry, "attempt": attempt, "retrying": retrying }));
+    }
+
+    /// Hooks that ran once for a slot.
+    pub fn run_hooks(&self, hooks: &Value) {
+        self.send(&json!({ "t": "runHooks", "hooks": hooks }));
     }
 
     /// A failure earlier in its serial group kept this test from running.
@@ -90,8 +106,8 @@ impl Reporters {
         self.send(&json!({ "t": "error", "error": error }));
     }
 
-    fn send(&self, message: &Value) {
-        let mut line = message.to_string().into_bytes();
+    fn send(&self, message: &impl Serialize) {
+        let mut line = serde_json::to_vec(message).expect("messages always serialize");
         line.push(b'\n');
         // Fails when the process is gone, which `wait` reports.
         let _ = self.outbox.send(line);
@@ -99,22 +115,23 @@ impl Reporters {
 
     /// Waits until all reporters are loaded.
     pub fn loaded(&mut self, reporter: &mut Reporter) -> Vec<TestError> {
-        self.wait("load", reporter).errors
+        self.wait("load", "load", reporter).errors
     }
 
     /// Waits for everything that reporters still do with the events so far.
     pub fn settle(&mut self, reporter: &mut Reporter) -> Vec<TestError> {
         self.send(&json!({ "t": "settle" }));
-        self.wait("finish their work", reporter).errors
+        self.wait("settle", "finish their work", reporter).errors
     }
 
     pub fn end(&mut self, status: &str, started_at: f64, duration: u64, reporter: &mut Reporter) -> Answer {
         self.send(&json!({ "t": "end", "status": status, "startedAt": started_at, "duration": duration }));
-        self.wait("finish", reporter)
+        self.wait("end", "finish", reporter)
     }
 
-    fn wait(&mut self, what: &str, reporter: &mut Reporter) -> Answer {
+    fn wait(&mut self, question: &str, what: &str, reporter: &mut Reporter) -> Answer {
         let interrupts_before = self.interrupts.load(Ordering::SeqCst);
+        let mut earlier = vec![];
         let mut announced = false;
         while !self.stopped {
             match self.events.recv_timeout(TICK) {
@@ -129,8 +146,12 @@ impl Reporters {
                         });
                     }
                 }
-                Ok(Event::Message { message: Message::Finished { errors, status, .. }, .. }) => {
-                    return Answer { errors, status };
+                Ok(Event::Message { message: Message::Finished { errors, status, to, .. }, .. }) => {
+                    // A run that ends early never waited for the answers before.
+                    earlier.extend(errors);
+                    if to == question {
+                        return Answer { errors: earlier, status };
+                    }
                 }
                 Ok(Event::Gone { .. }) | Err(RecvTimeoutError::Disconnected) => self.stopped = true,
                 Ok(Event::Message { .. }) | Err(RecvTimeoutError::Timeout) => {}
@@ -146,6 +167,7 @@ impl Reporters {
             }
         }
         let message = format!("The reporters could not {what}\nTheir process stopped ({})", self.hosts.reap(HOST));
-        Answer { errors: vec![TestError::new(message)], status: None }
+        earlier.push(TestError::new(message));
+        Answer { errors: earlier, status: None }
     }
 }

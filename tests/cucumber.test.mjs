@@ -126,6 +126,24 @@ test('hooks run in order and see the scenario', async t => {
   assert.match(error.location, /^features\/steps\.ts:8:/);
 });
 
+test('a wrapper changes steps and hooks, wherever it is set', async t => {
+  const root = project(t, {
+    'features/a.feature': 'Feature: F\n  Scenario: s\n    Given I have 2 apples',
+    'features/1.ts': `${imports}\n      Given('I have {int} apples', { wrapperOptions: { note: 'counted' } }, async (count: number) => log('step ' + count));\n      Before(() => log('before'));`,
+    'features/2.ts': `import { setDefinitionFunctionWrapper } from '@cucumber/cucumber';\nimport { appendFileSync } from 'node:fs';
+      setDefinitionFunctionWrapper((code: any, options: any) => function (this: any, ...args: any[]) { appendFileSync('log', 'wrapped ' + (options?.note ?? '') + '\\n'); return code.apply(this, args); });`
+  }, cucumber);
+  const { code, output } = await run(root);
+  assert.equal(code, 0, output);
+  assert.deepEqual(logOf(root), ['wrapped ', 'before', 'wrapped counted', 'step 2']);
+  const once = await run(project(t, {
+    'features/a.feature': 'Feature: F\n  Scenario: s\n    Given nothing',
+    'features/a.ts': `import { BeforeAll, HookTarget } from '@cucumber/cucumber';\nBeforeAll({ on: HookTarget.COORDINATOR }, () => {});`
+  }, cucumber));
+  assert.equal(once.code, 1);
+  assert.match(once.output, /BeforeAll\(\) runs once in every slot\. .* use globalSetup/);
+});
+
 test('concurrent scenarios share nothing', async t => {
   const scenarios = Array.from({ length: 200 }, (_, index) => `  Scenario: number ${index}\n    Given I am ${index}\n    Then I am still ${index}`);
   const root = project(t, {
@@ -365,7 +383,9 @@ test('files listed under `require` get what packages offer to `require`', async 
     import callable from 'callable';
     import { onlyModule } from 'only-module';
     import { version } from 'callable/package.json';
+    import compiled, { extra } from '../lib/compiled.cjs';
     Then('packages are right', async () => {
+      assert.deepEqual([${kind === 'require' ? 'compiled' : '(compiled as any).default'}, extra], ['own default', 1]);
       assert.deepEqual([build, all.build, (await import('dual')).build], ['${kind}', '${kind}', '${kind}']);
       assert.equal(dual.build, '${kind}');
       assert.equal(${kind === 'require' ? 'transpiled' : '(transpiled as any).default'}, 'the default');
@@ -382,6 +402,7 @@ test('files listed under `require` get what packages offer to `require`', async 
     'node_modules/callable/package.json': '{ "version": "1.0.0" }',
     'node_modules/only-module/package.json': '{ "type": "module", "exports": { "import": "./index.js" } }',
     'node_modules/only-module/index.js': `export const onlyModule = await 1;`,
+    'lib/compiled.cjs': `Object.defineProperty(exports, '__esModule', { value: true }); exports.default = 'own default'; exports.extra = 1;`,
     'features/a.feature': 'Feature: F\n  Scenario: s\n    Then packages are right',
     'steps/a.ts': step(kind)
   });

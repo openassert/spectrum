@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     global::Environment,
-    protocol::{Command, Message},
+    protocol::{Command, Message, TestError},
 };
 
 const OUTPUT_TAIL: usize = 16 * 1024;
@@ -49,6 +49,8 @@ pub enum Role {
 pub struct Hosts {
     role: Role,
     environment: Environment,
+    /// Whether the process writes to the terminal itself. It can only tell that it is one if nothing is in between.
+    direct: bool,
     listener: TcpListener,
     token: String,
     node: String,
@@ -74,12 +76,17 @@ impl Hosts {
         // Only our own children may connect, so the token must not be guessable.
         getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("No random source: {error}"))?;
         let token = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(Self { role, environment: Environment::new(), listener, token, node, root, bootstrap, manifest, events, hosts: vec![], epoch: 0 })
+        Ok(Self { role, environment: Environment::new(), direct: false, listener, token, node, root, bootstrap, manifest, events, hosts: vec![], epoch: 0 })
     }
 
     /// Applies to processes that start later.
     pub fn set_environment(&mut self, environment: Environment) {
         self.environment = environment;
+    }
+
+    /// For processes that start later. Only possible while nobody else draws on the terminal.
+    pub fn write_directly(&mut self) {
+        self.direct = true;
     }
 
     /// Accepts connections and forwards their messages. Call once, before the first `start`.
@@ -139,15 +146,17 @@ impl Hosts {
             .env("SPECTRUM_FIRST_SLOT", first_slot.to_string())
             .env("SPECTRUM_MANIFEST", &self.manifest)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(if self.direct { Stdio::inherit() } else { Stdio::piped() })
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("Cannot start {:?}. Node 24 or newer must be installed.", self.node))?;
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let echo = self.role != Role::Tests;
-        collect_output(child.stdout.take(), &output, echo.then(stdout));
-        let stderr = collect_output(child.stderr.take(), &output, echo.then(stderr));
+        // Do not write into the progress line.
+        let clear = !self.direct && stderr().is_terminal();
+        collect_output(child.stdout.take(), &output, echo.then(stdout), clear);
+        let stderr = collect_output(child.stderr.take(), &output, echo.then(stderr), clear);
         // A process that dies before it connects never closes a socket, so watch stderr as well.
         let events = self.events.clone();
         thread::spawn(move || {
@@ -251,7 +260,11 @@ fn read_messages(stream: TcpStream, token: &str, events: &Sender<Event>) {
                         return;
                     }
                 }
-                Err(error) => eprintln!("spectrum: ignored a malformed message from process {host}: {error}"),
+                Err(error) => {
+                    // A result may be missing now, so the run must not succeed.
+                    let error = TestError::new(format!("A message from a Node process could not be read: {error}"));
+                    let _ = events.send(Event::Message { host, epoch, message: Message::Stray { error } });
+                }
             },
         }
     }
@@ -262,6 +275,7 @@ fn collect_output(
     pipe: Option<impl Read + Send + 'static>,
     output: &Arc<Mutex<Vec<u8>>>,
     mut echo: Option<impl Write + Send + 'static>,
+    clear: bool,
 ) -> thread::JoinHandle<()> {
     let output = Arc::clone(output);
     thread::spawn(move || {
@@ -272,8 +286,7 @@ fn collect_output(
                 break;
             }
             if let Some(echo) = &mut echo {
-                // Do not write into the progress line.
-                if stderr().is_terminal() {
+                if clear {
                     let _ = stderr().write_all(b"\r\x1b[2K");
                 }
                 let _ = echo.write_all(&chunk[..read]).and_then(|()| echo.flush());

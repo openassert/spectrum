@@ -28,6 +28,9 @@ pub struct Definition {
     pub source: String,
     /// Only regular expressions have flags. Anything else is a Cucumber Expression.
     pub flags: Option<String>,
+    /// Position in the list of all definitions.
+    #[serde(skip)]
+    pub position: usize,
 }
 
 struct Entry {
@@ -49,7 +52,9 @@ impl Matcher {
     pub fn new(definitions: Vec<Definition>, parameters: &Parameters) -> Result<Self, (Definition, String)> {
         let prepared: Vec<(Entry, Vec<String>)> = definitions
             .into_par_iter()
-            .map(|definition| {
+            .enumerate()
+            .map(|(position, definition)| {
+                let definition = Definition { position, ..definition };
                 let source = match definition.flags {
                     Some(_) => definition.source.clone(),
                     None => expression::source(&definition.source, parameters).map_err(|problem| (definition.clone(), problem))?,
@@ -129,7 +134,7 @@ mod tests {
 
     fn matcher(patterns: &[(&str, Option<&str>)]) -> Result<Matcher, String> {
         let definitions = patterns.iter().map(|(source, flags)| Definition {
-            file: 0, key: source.to_string(), source: source.to_string(), flags: flags.map(String::from),
+            file: 0, key: source.to_string(), source: source.to_string(), flags: flags.map(String::from), position: 0,
         });
         let types = [
             ("", &[".*"][..]),

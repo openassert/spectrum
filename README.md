@@ -106,6 +106,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
 | `reporter` | | Your own reporters, see below |
 | `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
+| `passWithNoTests` | `false` | Succeed when no test is selected, also `--pass-with-no-tests` |
 | `alias` | | Replace import specifiers, in your code and in packages |
 | `shared` | | Project modules that all slots of a process share |
 | `cucumber` | | Run Cucumber features instead of specs, see below |
@@ -220,9 +221,33 @@ A slot plays the part of one of Cucumber's workers:
   is simpler.
 - `timeout` does not apply. Steps and hooks have their own, 5 seconds unless `setDefaultTimeout` changes it.
 
-Cucumber's formatters are not supported yet. The summary, `--json` and [reporters](#reporters) work as for specs.
-
 For types, keep `@cucumber/cucumber` installed or import from `@openassert/spectrum/cucumber`.
+
+### Formatters
+
+Cucumber's own formatters work, and so do those that others wrote for it, such as Allure's. `format` and `formatOptions`
+are the same as in Cucumber:
+
+```json
+{
+  "cucumber": {
+    "format": ["progress", "html:reports/cucumber.html", ["./reports/slow-steps.ts", "reports/slow.txt"]],
+    "formatOptions": { "theme": { "step": { "keyword": ["bold"] } } }
+  }
+}
+```
+
+- They need `@cucumber/cucumber` 10 or later in your project, because its code runs them.
+- One that writes to the terminal replaces spectrum's own report. `--verbose` shows both.
+- `formatOptions` can also be the path of a module that exports them, for options that JSON cannot express, such as
+  regular expressions.
+- They run in a process of their own, beside the tests. The messages about a scenario's steps arrive when the scenario
+  ends, with the times at which the steps ran.
+- They learn about features with selected scenarios, not about all others.
+- A `BeforeAll` hook that fails shows up as the first step of the scenarios that needed it.
+- A formatter that fails does not stop the run, but its exit code is then 1.
+
+[Reporters](#reporters) for Playwright and `--json` work with features as well.
 
 ## Choosing the concurrency
 

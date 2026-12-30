@@ -9,6 +9,12 @@ export interface Connection {
   end(): void;
 }
 
+/** Text that was cut inside of an emoji has half a character at its end, which other JSON parsers reject. */
+const wellFormed = (json: string): string => (
+  // An escaped backslash may stand before the letters `ud8`.
+  json.includes('\\ud') ? json.replace(/\\\\|\\ud[89a-f][0-9a-f]{2}/g, found => (found === '\\\\' ? found : '\\ufffd')) : json
+);
+
 export function connectToParent<Command>(execute: (command: Command) => void): Connection {
   const { SPECTRUM_PORT, SPECTRUM_TOKEN: token, SPECTRUM_HOST, SPECTRUM_EPOCH } = process.env;
   // Project code sees the environment. It has no business with ours.
@@ -16,16 +22,21 @@ export function connectToParent<Command>(execute: (command: Command) => void): C
 
   const socket = connect({ host: '127.0.0.1', port: Number(SPECTRUM_PORT), noDelay: true });
   const send = (message: object) => {
-    socket.write(`${JSON.stringify(message)}\n`);
+    socket.write(`${wellFormed(JSON.stringify(message))}\n`);
   };
   send({ t: 'hello', token, host: Number(SPECTRUM_HOST), epoch: Number(SPECTRUM_EPOCH) });
 
-  let buffered = '';
+  /** The start of a line whose end has not arrived. */
+  let parts: string[] = [];
   socket.setEncoding('utf8');
   socket.on('data', (chunk: string) => {
-    const lines = (buffered + chunk).split('\n');
-    buffered = lines.pop()!;
-    lines.forEach(line => execute(JSON.parse(line) as Command));
+    const lines = chunk.split('\n');
+    parts.push(lines[0]);
+    if (lines.length > 1) {
+      lines[0] = parts.join('');
+      parts = [lines.pop()!];
+      lines.forEach(line => execute(JSON.parse(line) as Command));
+    }
   });
   // Without the parent there is nobody to report to.
   const quit = () => process.kill(process.pid, 'SIGKILL');

@@ -1,4 +1,4 @@
-// What step definitions import: the API of `@cucumber/cucumber`, without its formatters.
+// What step definitions import: the API of `@cucumber/cucumber`. Formatters use the real package, see `formatters.ts`.
 import type { Readable } from 'node:stream';
 
 import { currentScope } from './context.ts';
@@ -12,8 +12,13 @@ export type Status = typeof Status[keyof typeof Status];
 export interface StepResult {
   status: Status;
   duration: { seconds: number; nanos: number };
+  /** The error with its stack. */
   message?: string;
+  exception?: { type: string; message?: string; stackTrace?: string };
 }
+
+/** A hook that ran once for a slot. */
+export interface RunHookRecord { hook: string; worker: number; startedAt: number; finishedAt: number; result: StepResult }
 
 export interface PickleStep {
   id: string;
@@ -127,7 +132,9 @@ export class DataTable {
 
 type Code = (this: any, ...args: any[]) => any;
 export interface IDefineStepOptions { timeout?: number; wrapperOptions?: any }
-export interface HookOptions { name?: string; tags?: string; timeout?: number }
+export interface HookOptions { name?: string; tags?: string; timeout?: number; wrapperOptions?: any; on?: HookTarget }
+export const HookTarget = { WORKER: 'WORKER', COORDINATOR: 'COORDINATOR' } as const;
+export type HookTarget = typeof HookTarget[keyof typeof HookTarget];
 export interface IParameterTypeDefinition<T> {
   name: string;
   regexp: RegExp | string | readonly (RegExp | string)[];
@@ -140,9 +147,12 @@ export interface IParameterTypeDefinition<T> {
 export type ParallelRule = (candidate: Pickle, running: Pickle[]) => boolean;
 
 type Frame = ReturnType<typeof callerFrame>;
-export interface Definition { code: Code; timeout?: number; frame: Frame }
+export interface Definition { code: Code; timeout?: number; wrapperOptions?: any; frame: Frame; /** Grows with every definition of the process. */ order: number }
 export interface StepDefinition extends Definition { pattern: string | RegExp; key: string; expression?: unknown }
-export interface HookDefinition extends Definition { name?: string; tags?: string }
+export interface HookDefinition extends Definition { /** The same in every slot. */ id: string; name?: string; tags?: string }
+export interface ParameterTypeDefinition extends IParameterTypeDefinition<any> { frame: Frame; order: number }
+
+let definitions = 0;
 
 /** What one slot knows about steps and hooks. */
 export class Library {
@@ -155,10 +165,11 @@ export class Library {
   readonly afterStep: HookDefinition[] = [];
   readonly beforeAll: HookDefinition[] = [];
   readonly afterAll: HookDefinition[] = [];
-  readonly parameterTypes: IParameterTypeDefinition<any>[] = [];
+  readonly parameterTypes: ParameterTypeDefinition[] = [];
   World?: new (options: IWorldOptions) => object;
   defaultTimeout?: number;
   wrapper?: (code: Code, options?: any) => Code;
+  private readonly wrapped = new Map<Definition, Code>();
   parallelRule?: ParallelRule;
   /** Whether to note where each step is defined, for messages. */
   places = true;
@@ -168,6 +179,23 @@ export class Library {
   readonly files = new Map<string, Promise<unknown>>();
   /** Settles once every scenario of the slot can run. */
   ready?: Promise<void>;
+  /** `BeforeAll` and `AfterAll` hooks that ran, until formatters are told. */
+  readonly runHooks: RunHookRecord[] = [];
+
+  /** What to call for a step or hook. The project may set a wrapper before or after it defines them. */
+  codeOf(definition: Definition): Code {
+    const wrapper = this.wrapper ?? common.wrapper;
+    let code = wrapper ? this.wrapped.get(definition) : definition.code;
+    if (!code) {
+      code = wrapper!(definition.code, definition.wrapperOptions) ?? definition.code;
+      if (code !== definition.code) {
+        // Arguments are checked against the original function.
+        Object.defineProperty(code, 'length', { value: definition.code.length, configurable: true });
+      }
+      this.wrapped.set(definition, code);
+    }
+    return code;
+  }
 }
 
 /** What packages define. They are loaded once per process, so it counts for all slots. */
@@ -207,18 +235,16 @@ export const defineStep: DefineStep = function step(pattern: string | RegExp, ..
   checkCode(`The step \`${pattern}\``, code, options.timeout);
   const target = library();
   const key = String(pattern);
-  const wrapped = target.wrapper?.(code, options.wrapperOptions) ?? code;
-  if (wrapped !== code) {
-    // Arguments are checked against the original function.
-    Object.defineProperty(wrapped, 'length', { value: code.length, configurable: true });
-  }
-  const definition: StepDefinition = { pattern, key, code: wrapped, timeout: options.timeout, frame: target.places ? callerFrame(step) : undefined };
+  definitions += 1;
+  const definition: StepDefinition = {
+    pattern, key, code, timeout: options.timeout, wrapperOptions: options.wrapperOptions, order: definitions, frame: target.places ? callerFrame(step) : undefined
+  };
   target.steps.push(definition);
   target.stepsByKey.set(key, [...target.stepsByKey.get(key) ?? [], definition]);
 };
 export { defineStep as Given, defineStep as When, defineStep as Then };
 
-type HookList = 'before' | 'after' | 'beforeStep' | 'afterStep' | 'beforeAll' | 'afterAll';
+export type HookList = 'before' | 'after' | 'beforeStep' | 'afterStep' | 'beforeAll' | 'afterAll';
 
 export interface DefineHook<Parameter> {
   <WorldType = any>(code: (this: WorldType, parameter: Parameter, ...rest: any[]) => any): void;
@@ -230,7 +256,13 @@ function hook<Parameter>(name: string, list: HookList): DefineHook<Parameter> {
     const [given, code] = args.length > 1 ? args as [HookOptions | string, Code] : [{}, args[0] as Code];
     const options = typeof given === 'string' ? { tags: given } : given;
     checkCode(`${name}()`, code, options.timeout);
-    setUp()[list].push({ ...options, code, frame: callerFrame(define) });
+    if (options.on === HookTarget.COORDINATOR) {
+      throw new Error(`${name}() runs once in every slot. For something that runs once for the whole run, use globalSetup or globalTeardown instead of \`on\`.`);
+    }
+    const target = setUp();
+    definitions += 1;
+    const id = `${target === common ? 'package-' : ''}${list}-${target[list].length}`;
+    target[list].push({ ...options, id, code, order: definitions, frame: callerFrame(define) });
   };
 }
 
@@ -256,7 +288,8 @@ export function setDefinitionFunctionWrapper(wrapper: (code: any, options?: any)
 }
 
 export function defineParameterType<T>(definition: IParameterTypeDefinition<T>): void {
-  setUp().parameterTypes.push(definition);
+  definitions += 1;
+  setUp().parameterTypes.push({ ...definition, order: definitions, frame: callerFrame(defineParameterType) });
 }
 
 export function setParallelCanAssign(rule: ParallelRule): void {

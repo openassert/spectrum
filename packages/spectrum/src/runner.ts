@@ -6,6 +6,7 @@ import { reportError, SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { FixtureStore, parameterNames } from './fixtures.ts';
 import type { Fixture, Invoke } from './fixtures.ts';
+import type { StepRecord } from './scenario-runner.ts';
 import { annotationsOf, applyModifier, fixturePool, tagsOf, testId, timeoutOf, titlesOf } from './registry.ts';
 import type { FileSuite, Hook, Suite, Test } from './registry.ts';
 import { TestInfo } from './test-info.ts';
@@ -25,6 +26,10 @@ export interface Attempt {
   annotations: { type: string; description?: string }[];
   attachments: { name: string; contentType: string; path?: string; /** Base64, only sent for reporters. */ body?: string }[];
   expectedStatus?: TestStatus;
+  /** Whether another attempt could not end differently. */
+  conclusive?: boolean;
+  /** Only for formatters. */
+  trace?: StepRecord[];
 }
 
 const OUTPUT_LIMIT = 256 * 1024;

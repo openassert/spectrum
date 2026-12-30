@@ -1,6 +1,6 @@
 // Runs Cucumber scenarios on one slot, with the rules of Cucumber's own runner.
-import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
+import { inspect } from 'node:util';
 
 import {
   CucumberExpression, CucumberExpressionGenerator, ParameterType, ParameterTypeRegistry, RegularExpression
@@ -11,8 +11,10 @@ import { Deadline } from './clock.ts';
 import { runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { common, DataTable, Status, World } from './cucumber.ts';
-import type { AttachOptions, Definition, HookDefinition, Library, Pickle, PickleStep, StepDefinition, StepResult } from './cucumber.ts';
-import { originalPosition, place, readableStack, reportError } from './errors.ts';
+import type {
+  AttachOptions, Definition, HookDefinition, HookList, Library, ParameterTypeDefinition, Pickle, PickleStep, StepDefinition, StepResult
+} from './cucumber.ts';
+import { describeError, originalPosition, place, reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { importFile } from './modules.ts';
 import { RunningTest, TimeoutError } from './runner.ts';
@@ -40,7 +42,23 @@ export interface Support {
   always: number[];
   /** Whether scenarios may only start when a rule of the project allows it. */
   ruled: boolean;
+  /** Only for formatters. */
+  details?: SupportDetails;
 }
+
+/** Everything about steps and hooks that formatters may ask for. */
+export interface SupportDetails {
+  steps: (Pick<StepDefinition, 'frame' | 'order'> & { source: string; flags?: string; code?: string })[];
+  hooks: (Pick<HookDefinition, 'id' | 'name' | 'tags' | 'frame' | 'order'> & { list: HookList })[];
+  parameterTypes: { name?: string; regexps: string[]; useForSnippets: boolean; preferForRegexpMatch: boolean; frame: Definition['frame']; order: number }[];
+}
+
+export interface AttachmentRecord { body: string; base64: boolean; mediaType: string; fileName?: string; at: number }
+/** What formatters learn about a step, or about a hook of a scenario. */
+export interface StepRecord { startedAt: number; finishedAt: number; result: StepResult; attachments: AttachmentRecord[] }
+
+/** What formatters call the steps and hooks of a scenario. */
+export const testStepId = (scenario: string, position: number): string => `${scenario}-${position}`;
 
 const DEFAULT_TIMEOUT = 5000;
 /** From harmless to severe. The most severe result of all steps is the result of the scenario. */
@@ -57,14 +75,16 @@ function load(slot: Slot, path: string): Promise<unknown> {
 }
 
 /** Loads all files and lists what they define. */
-export async function describeSupport(slot: Slot, files: string[]): Promise<Support> {
+export async function describeSupport(slot: Slot, files: string[], { cucumber }: Config): Promise<Support> {
   const { library } = slot;
+  const steps: StepDefinition[] = [];
   const support: Support = { definitions: [], parameters: [], always: [], ruled: false };
   for (const [file, path] of files.entries()) {
     const others = library.others + common.others;
     const before = [library, common].map(({ steps }) => steps.length);
     await load(slot, path);
     const added = [library, common].flatMap(({ steps }, index) => steps.slice(before[index]));
+    steps.push(...added);
     for (const { key, pattern } of added) {
       support.definitions.push(typeof pattern === 'string' ? { file, key, source: pattern } : { file, key, source: pattern.source, flags: pattern.flags });
     }
@@ -76,7 +96,24 @@ export async function describeSupport(slot: Slot, files: string[]): Promise<Supp
   // With those that every version of the library brings along.
   support.parameters = [...parameterTypes(library).parameterTypes].map(({ name, regexpStrings }) => [name ?? '', [...regexpStrings]]);
   support.ruled = Boolean(library.parallelRule ?? common.parallelRule);
+  if (cucumber!.format.length > 0) {
+    support.details = describeDetails(library, steps, cucumber!.format.some(({ name }) => name === 'usage-json'));
+  }
   return support;
+}
+
+function describeDetails(library: Library, steps: StepDefinition[], withCode: boolean): SupportDetails {
+  const lists: HookList[] = ['before', 'after', 'beforeStep', 'afterStep', 'beforeAll', 'afterAll'];
+  return {
+    steps: steps.map(({ pattern, frame, order, code }) => ({
+      ...typeof pattern === 'string' ? { source: pattern } : { source: pattern.source, flags: pattern.flags },
+      frame, order, code: withCode ? String(code) : undefined
+    })),
+    hooks: lists.flatMap(list => [...common[list], ...library[list]].map(({ id, name, tags, frame, order }) => ({ list, id, name, tags, frame, order }))),
+    parameterTypes: [...common.parameterTypes, ...library.parameterTypes].map(({ name, regexp, useForSnippets = true, preferForRegexpMatch = false, frame, order }) => ({
+      name, regexps: [regexp].flat().map(each => (typeof each === 'string' ? each : each.source)), useForSnippets, preferForRegexpMatch, frame, order
+    }))
+  };
 }
 
 const registries = new WeakMap<Library, ParameterTypeRegistry>();
@@ -84,18 +121,27 @@ const registries = new WeakMap<Library, ParameterTypeRegistry>();
 function parameterTypes(library: Library): ParameterTypeRegistry {
   let registry = registries.get(library);
   if (!registry) {
-    registry = new ParameterTypeRegistry();
-    for (const { name, regexp, transformer, useForSnippets = true, preferForRegexpMatch = false } of [...common.parameterTypes, ...library.parameterTypes]) {
-      registry.defineParameterType(new ParameterType(name, regexp as RegExp, null, transformer as any, useForSnippets, preferForRegexpMatch));
-    }
+    registry = registryOf([...common.parameterTypes, ...library.parameterTypes]);
     registries.set(library, registry);
   }
   return registry;
 }
 
+export function registryOf(types: Pick<ParameterTypeDefinition, 'name' | 'regexp' | 'transformer' | 'useForSnippets' | 'preferForRegexpMatch'>[]): ParameterTypeRegistry {
+  const registry = new ParameterTypeRegistry();
+  for (const { name, regexp, transformer, useForSnippets = true, preferForRegexpMatch = false } of types) {
+    registry.defineParameterType(new ParameterType(name, regexp as RegExp, null, transformer as any, useForSnippets, preferForRegexpMatch));
+  }
+  return registry;
+}
+
+export const expressionOf = (pattern: string | RegExp, registry: ParameterTypeRegistry): CucumberExpression | RegularExpression => (
+  typeof pattern === 'string' ? new CucumberExpression(pattern, registry) : new RegularExpression(pattern, registry)
+);
+
 const tagExpressions = new Map<string, ReturnType<typeof parseTags>>();
 
-function applies({ tags }: HookDefinition, pickle: Pickle): boolean {
+export function applies({ tags }: { tags?: string }, pickle: Pickle): boolean {
   if (!tags) {
     return true;
   }
@@ -130,9 +176,10 @@ class RunningScenario extends RunningTest {
 }
 
 /** Calls code of the project the way Cucumber does: it may be synchronous, return a promise or take a callback. */
-async function call(slot: Slot, label: string, { code, timeout }: Definition, receiver: object, args: unknown[]): Promise<unknown> {
+async function call(slot: Slot, label: string, definition: Definition, receiver: object, args: unknown[]): Promise<unknown> {
   const { library, test } = slot;
-  const limit = timeout ?? library.defaultTimeout ?? common.defaultTimeout ?? DEFAULT_TIMEOUT;
+  const code = library.codeOf(definition);
+  const limit = definition.timeout ?? library.defaultTimeout ?? common.defaultTimeout ?? DEFAULT_TIMEOUT;
   const scope = new Scope(slot, label);
   const takesCallback = code.length === args.length + 1;
   let deadline: Deadline | undefined;
@@ -192,11 +239,17 @@ async function runHooksOfRun(slot: Slot, kind: string, hooks: HookDefinition[], 
   const errors: unknown[] = [];
   slot.runContext = { parameters: config.cucumber!.worldParameters };
   for (const hook of hooks) {
+    const startedAt = Date.now();
+    const clock = performance.now();
+    let failure = {};
     try {
       await call(slot, named(kind, hook), hook, slot.runContext, []);
     } catch (error) {
       errors.push(labelled(`${named(kind, hook)} (${placeOf(hook)})`, error));
+      failure = { status: Status.FAILED, ...details(error) };
     }
+    const result = { status: Status.PASSED, duration: duration(performance.now() - clock), ...failure };
+    slot.library.runHooks.push({ hook: hook.id, worker: slot.index, startedAt, finishedAt: Date.now(), result });
   }
   slot.runContext = undefined;
   return errors;
@@ -215,6 +268,13 @@ function labelled(label: string, error: unknown): ReportedError {
   return { ...reported, message: `${label}\n${reported.message}` };
 }
 
+/** An error the way hooks and formatters expect it. */
+function details(error: unknown): Pick<StepResult, 'message' | 'exception'> {
+  const message = error instanceof Error ? describeError(error) : `Error: ${typeof error === 'string' ? error : inspect(error)}`;
+  const { constructor, message: text } = (error instanceof Error ? error : { constructor: Error, message: String(error) });
+  return { message, exception: { type: constructor.name, message: text, stackTrace: message } };
+}
+
 class ScenarioRun {
   private readonly slot: Slot;
   private readonly config: Config;
@@ -223,16 +283,22 @@ class ScenarioRun {
   private readonly running: RunningScenario;
   private readonly results: StepResult[] = [];
   private readonly parameter: { pickle: Pickle; gherkinDocument: any; testCaseStartedId: string };
+  /** Whether formatters want to know what happens. */
+  private readonly traced: boolean;
+  private readonly trace: StepRecord[] = [];
+  /** Of the step that is running. */
+  private attachments: AttachmentRecord[] = [];
   private world!: object;
   private error: unknown;
   private timedOut = false;
 
-  constructor(slot: Slot, config: Config, root: string, scenario: Scenario, retry: number) {
+  constructor(slot: Slot, config: Config, root: string, scenario: Scenario, retry: number, id: string) {
     const { pickle, titles, path, document } = scenario;
     this.slot = slot;
     this.config = config;
     this.scenario = scenario;
     this.retry = retry;
+    this.traced = config.cucumber!.format.length > 0;
     const file = resolve(root, path);
     this.running = new RunningScenario(new TestInfo({
       title: titles.at(-1)!, id: scenario.id, titlePath: [file, ...titles], file, line: pickle.location.line,
@@ -246,7 +312,7 @@ class ScenarioRun {
       get gherkinDocument() {
         return parsed ??= JSON.parse(document);
       },
-      testCaseStartedId: randomUUID()
+      testCaseStartedId: id
     };
   }
 
@@ -276,7 +342,24 @@ class ScenarioRun {
     }
     const failed = status !== Status.PASSED && status !== Status.SKIPPED || info.errors.length > 0;
     info.status = failed ? (this.timedOut ? 'timedOut' : 'failed') : status === Status.SKIPPED ? 'skipped' : 'passed';
-    return { attempt: running.finish(!failed, startDate, performance.now() - startedAt, config), usable };
+    this.trace.at(-1)?.attachments.push(...this.attachments);
+    const attempt: Attempt = {
+      ...running.finish(!failed, startDate, performance.now() - startedAt, config),
+      conclusive: status === Status.UNDEFINED || status === Status.AMBIGUOUS || status === Status.PENDING,
+      trace: this.traced ? this.trace : undefined
+    };
+    return { attempt, usable };
+  }
+
+  /** Runs a step, or a hook of the scenario. */
+  private async advance(run: () => StepResult | Promise<StepResult>): Promise<void> {
+    const startedAt = Date.now();
+    const result = await run();
+    this.results.push(result);
+    if (this.traced) {
+      // Later hooks may change the result.
+      this.trace.push({ startedAt, finishedAt: Date.now(), result: { ...result }, attachments: this.attachments.splice(0) });
+    }
   }
 
   private async runAll(): Promise<void> {
@@ -285,25 +368,25 @@ class ScenarioRun {
     const Own = library.World ?? common.World ?? World;
     this.world = new Own({
       attach: this.attach.bind(this) as any,
-      log: text => this.running.write(`${text}\n`),
+      log: text => {
+        this.running.write(`${text}\n`);
+        this.record(text, 'text/x.cucumber.log+plain');
+      },
       link: (...urls) => void this.attach(urls.join('\n'), 'text/uri-list'),
       parameters: structuredClone(this.config.cucumber!.worldParameters)
     });
     slot.world = this.world;
 
     for (const hook of [...common.before, ...library.before].filter(each => applies(each, pickle))) {
-      if (this.worst().status === Status.PASSED) {
-        this.results.push(await this.runHook('Before', hook, this.parameter));
-      }
+      await this.advance(() => (this.worst().status === Status.PASSED ? this.runHook('Before', hook, this.parameter) : { status: Status.SKIPPED, duration: duration(0) }));
     }
     for (const [index, step] of steps.entries()) {
-      const { result } = await this.runStep(pickle.steps[index], step);
-      this.results.push(result);
+      await this.advance(async () => (await this.runStep(pickle.steps[index], step)).result);
     }
     for (const hook of [...common.after, ...library.after].reverse().filter(each => applies(each, pickle))) {
       const result = this.worst();
       const willBeRetried = result.status === Status.FAILED && this.retry < retries;
-      this.results.push(await this.runHook('After', hook, withDocument(this.parameter, { result, error: this.error, willBeRetried })));
+      await this.advance(() => this.runHook('After', hook, withDocument(this.parameter, { result, error: this.error, willBeRetried })));
     }
   }
 
@@ -351,7 +434,7 @@ class ScenarioRun {
     }
 
     const end = this.running.begin(title);
-    const parameter = withDocument(this.parameter, { pickleStep, testStepId: randomUUID() });
+    const parameter = withDocument(this.parameter, { pickleStep, testStepId: testStepId(this.scenario.id, this.results.length) });
     const outcomes: Outcome[] = [];
     for (const hook of [...common.beforeStep, ...library.beforeStep].filter(each => applies(each, pickle))) {
       outcomes.push(await this.attempt(named('BeforeStep', hook), hook, async () => [parameter]));
@@ -370,6 +453,7 @@ class ScenarioRun {
     outcomes.forEach(outcome => this.report(label, outcome, outcome === own ? original : undefined));
     const worst = this.worst(outcomes.map(({ result }) => result));
     const outcome = outcomes.find(({ result }) => result === worst) ?? nothing(Status.PASSED);
+    outcome.result.duration = duration(outcomes.reduce((sum, { result: { duration: { seconds, nanos } } }) => sum + seconds * 1000 + nanos / 1e6, 0));
     outcome.result.status === Status.FAILED ? end(outcome.error) : end();
     return outcome;
   }
@@ -401,12 +485,9 @@ class ScenarioRun {
     const soft = info.errors.splice(known);
     if (soft.length > 0) {
       status = Status.FAILED;
-      error ??= Object.assign(new Error(soft[0].message), { stack: soft[0].stack });
+      error ??= Object.assign(new Error(soft[0].message), { stack: `${soft[0].message}\n${soft[0].stack}` });
     }
-    const result: StepResult = { status, duration: duration(performance.now() - startedAt) };
-    if (status === Status.FAILED) {
-      result.message = error instanceof Error ? readableStack(error.stack || error.message) : String(error);
-    }
+    const result: StepResult = { status, duration: duration(performance.now() - startedAt), ...status === Status.FAILED ? details(error) : {} };
     const thrown = soft.length === 0 || (error as Error).message !== soft[0].message;
     return { result, error, reported: error === undefined ? [] : [...soft, ...thrown ? [reportError(error)] : []] };
   }
@@ -427,9 +508,7 @@ class ScenarioRun {
   private async argumentsOf(definition: StepDefinition, { text, argument }: PickleStep): Promise<unknown[]> {
     const { pattern } = definition;
     const registry = parameterTypes(this.slot.library);
-    const expression = (definition.expression ??= typeof pattern === 'string'
-      ? new CucumberExpression(pattern, registry)
-      : new RegularExpression(pattern, registry)) as CucumberExpression;
+    const expression = (definition.expression ??= expressionOf(pattern, registry)) as CucumberExpression;
     const args = await Promise.all((expression.match(text) ?? []).map(match => match.getValue(this.world)));
     if (argument?.dataTable) {
       args.push(new DataTable(argument.dataTable));
@@ -448,12 +527,13 @@ class ScenarioRun {
 
   private attach(data: unknown, given?: string | AttachOptions, callback?: () => void): void | Promise<void> {
     const { mediaType, fileName } = typeof given === 'string' ? { mediaType: given, fileName: undefined } : given ?? {};
-    const add = (body: Buffer, contentType: string) => {
+    const add = (body: Buffer, contentType: string, text?: string) => {
       this.running.info.attachments.push({ name: fileName ?? 'attachment', contentType, body });
+      this.record(text ?? body, contentType, fileName);
     };
     if (typeof data === 'string') {
       const encoded = mediaType?.startsWith('base64:');
-      add(Buffer.from(data, encoded ? 'base64' : 'utf8'), mediaType?.replace('base64:', '') ?? 'text/plain');
+      add(Buffer.from(data, encoded ? 'base64' : 'utf8'), mediaType?.replace('base64:', '') ?? 'text/plain', encoded ? undefined : data);
       return;
     }
     if (!mediaType) {
@@ -478,6 +558,13 @@ class ScenarioRun {
     }
     collected.then(callback, callback);
   }
+
+  private record(content: string | Buffer, mediaType: string, fileName?: string): void {
+    if (this.traced) {
+      const base64 = typeof content !== 'string';
+      this.attachments.push({ body: base64 ? content.toString('base64') : content, base64, mediaType, fileName, at: Date.now() });
+    }
+  }
 }
 
 /** Copies a hook parameter without parsing the document. */
@@ -492,6 +579,9 @@ function duration(milliseconds: number): StepResult['duration'] {
   return { seconds, nanos: Math.round((milliseconds - seconds * 1000) * 1e6) };
 }
 
-export function runScenario(slot: Slot, config: Config, root: string, scenario: Scenario, retry: number): Promise<{ attempt: Attempt; usable: boolean }> {
-  return new ScenarioRun(slot, config, root, scenario, retry).run();
+/** `id` is what hooks and formatters call this attempt. */
+export function runScenario(
+  slot: Slot, config: Config, root: string, scenario: Scenario, retry: number, id: string
+): Promise<{ attempt: Attempt; usable: boolean }> {
+  return new ScenarioRun(slot, config, root, scenario, retry, id).run();
 }

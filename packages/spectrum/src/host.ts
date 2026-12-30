@@ -1,11 +1,12 @@
 // The Node side of the protocol: loads spec files into slots and runs what it is told to run.
+import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
 
 import { connectToParent } from './connection.ts';
 import type { Connection } from './connection.ts';
 import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
-import { currentScope, isolateEnvironment, isolateGlobals, runInScope, runPackage, Scope } from './context.ts';
+import { currentScope, isFollowed, isolateEnvironment, isolateGlobals, runInScope, runPackage, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { common, Library } from './cucumber.ts';
 import type { Pickle } from './cucumber.ts';
@@ -239,8 +240,8 @@ class Host {
       // On a slot of its own, since scenarios only load the files they need.
       const { index } = this.slots[0];
       const coordinator = { index, ...freshState(index, this.config) };
-      coordinator.library.places = false;
-      const support = await describeSupport(coordinator, files);
+      coordinator.library.places = this.config.cucumber!.format.length > 0;
+      const support = await describeSupport(coordinator, files, this.config);
       this.coordinator = support.ruled ? coordinator : undefined;
       this.send({ t: 'support', support });
     } catch (error) {
@@ -286,11 +287,13 @@ class Host {
     try {
       await this.preload();
       const { runScenario } = await import('./scenario-runner.ts');
-      if (this.config.reporter.length > 0) {
-        this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now() });
+      const id = randomUUID();
+      if (isFollowed(this.config)) {
+        this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now(), id });
       }
-      const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry);
+      const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry, id);
       healthy = usable;
+      this.reportRunHooks(slot);
       this.send({ t: 'result', run, ordinal, attempt });
     } catch (error) {
       slot.test = undefined;
@@ -300,6 +303,13 @@ class Host {
       await this.reset(slot);
     }
     this.send({ t: 'done', run });
+  }
+
+  private reportRunHooks({ library }: Slot): void {
+    const hooks = library.runHooks.splice(0);
+    if (hooks.length > 0 && this.config.cucumber!.format.length > 0) {
+      this.send({ t: 'runHooks', hooks });
+    }
   }
 
   /** After a failure nothing is known about the state left behind, so the slot starts over. */
@@ -317,6 +327,7 @@ class Host {
       for (const error of await finishSlot(slot, this.config)) {
         this.send({ t: 'stray', error });
       }
+      this.reportRunHooks(slot);
     }
   }
 

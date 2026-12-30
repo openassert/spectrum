@@ -9,16 +9,20 @@ import { pathToFileURL } from 'node:url';
 enableCompileCache(process.env.NODE_COMPILE_CACHE || join(dirname(process.env.SPECTRUM_MANIFEST), 'compile-cache'));
 
 const manifest = JSON.parse(readFileSync(process.env.SPECTRUM_MANIFEST, 'utf8'));
+// Formatters extend Cucumber's own classes, so in their process its name leads to the real package.
+const real = process.env.SPECTRUM_ROLE === 'reporters' && manifest.config.cucumber?.format.length > 0 ? '@cucumber/cucumber' : undefined;
 const modules = new Map();
 for (const [path, module] of Object.entries(manifest.modules)) {
-  const imports = new Map(Object.entries(module.imports).map(([name, target]) => [name, pathToFileURL(target).href]));
+  const imports = new Map(Object.entries(module.imports)
+    .filter(([name]) => name !== real)
+    .map(([name, target]) => [name, pathToFileURL(target).href]));
   modules.set(pathToFileURL(path).href, { ...module, path, imports });
 }
 
 // Packages that extend another runner have to work with this one, just like the project's own code.
 const own = { '@openassert/spectrum': './index.js', '@openassert/spectrum/cucumber': './cucumber.js' };
 const ownEntries = new Map(Object.entries(manifest.config.alias)
-  .filter(([, target]) => target in own)
+  .filter(([name, target]) => target in own && name !== real)
   .map(([name, target]) => [name, new URL(own[target], import.meta.url).href]));
 
 function required(specifier, from) {

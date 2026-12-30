@@ -107,7 +107,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
     } else {
         (discover::spec_files(&config, &cli.filters)?, vec![])
     };
-    if files.is_empty() {
+    if files.is_empty() && !config.pass_with_no_tests {
         bail!("No spec files found in {}", config.test_dir.display());
     }
 
@@ -123,8 +123,22 @@ pub fn run(cli: &Cli) -> Result<i32> {
             .entry(&reporter.name)
             .with_context(|| format!("Reporter {} is neither a file nor an installed package", reporter.name))?;
     }
+    let mut reporter_files: Vec<PathBuf> = config.reporter.iter().map(|reporter| reporter.path.clone()).collect();
+    if let Some(cucumber) = &mut config.cucumber {
+        if cli.list {
+            cucumber.format.clear();
+        }
+        for format in &mut cucumber.format {
+            format.path = compiler.entry(&format.name);
+            reporter_files.extend(format.path.clone());
+        }
+        if let Some(name) = cucumber.format_options.as_str().filter(|_| !cucumber.format.is_empty()) {
+            let path = compiler.entry(name).with_context(|| format!("formatOptions {name} is neither a file nor an installed package"))?;
+            cucumber.format_options = path.to_string_lossy().into();
+            reporter_files.push(path);
+        }
+    }
     let config = config;
-    let reporter_files: Vec<PathBuf> = config.reporter.iter().map(|reporter| reporter.path.clone()).collect();
     // Listing only loads spec files. Nobody expects it to create users or start servers.
     let global_files: Vec<PathBuf> = [&config.global_setup, &config.global_teardown]
         .into_iter()
@@ -201,9 +215,12 @@ pub fn run(cli: &Cli) -> Result<i32> {
     }
     // They start after the setup and beside the tests, so they cost no time and see its environment.
     let mut reporters = None;
-    if !config.reporter.is_empty() {
+    if !reporter_files.is_empty() || config.cucumber.as_ref().is_some_and(|cucumber| !cucumber.format.is_empty()) {
         let (mut reporter_hosts, reporter_events) = start_hosts(Role::Reporters)?;
         reporter_hosts.set_environment(environment.clone());
+        if config.quiet {
+            reporter_hosts.write_directly();
+        }
         reporters = Some(Reporters::start(reporter_hosts, reporter_events, Arc::clone(&interrupts))?);
     }
     hosts.set_environment(environment);
@@ -572,8 +589,11 @@ impl Runner<'_> {
 
     /// Reporters learn about all tests at once, so this waits for files that are loaded later.
     fn announce_tests(&mut self) {
-        if let Some(reporters) = self.reporters.as_mut().filter(|_| self.deferred.is_empty() && self.loading == 0) {
-            reporters.begin(&self.tests, &self.paths, self.config.retries);
+        let ready = self.deferred.is_empty() && self.loading == 0;
+        if let Some(reporters) = self.reporters.as_mut().filter(|reporters| ready && !reporters.begun) {
+            let overview = self.suite.as_ref().filter(|suite| suite.is_described());
+            let overview = overview.map(|suite| suite.overview(self.tests.iter().map(|test| (test.file, test.case.ordinal))));
+            reporters.begin(&self.tests, &self.paths, self.config.retries, overview);
         }
     }
 
@@ -594,7 +614,8 @@ impl Runner<'_> {
             reporters.error(&TestError::new(format!("{failure:#}")));
         }
         self.settle_reporters();
-        let failed = failure.is_some() || !self.errors.is_empty() || self.tests.is_empty() || report::totals(&self.tests).failed > 0;
+        let nothing = self.tests.is_empty() && !self.config.pass_with_no_tests;
+        let failed = failure.is_some() || !self.errors.is_empty() || nothing || report::totals(&self.tests).failed > 0;
         let status = if self.interrupted { "interrupted" } else if failed { "failed" } else { "passed" };
         let started_at = started_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
         let duration = self.started.elapsed().as_millis() as u64;
@@ -704,11 +725,11 @@ impl Runner<'_> {
 
     fn message(&mut self, message: Message) {
         match message {
-            Message::Started { run, ordinal, worker, started_at } => {
+            Message::Started { run, ordinal, worker, started_at, id } => {
                 let Some(unit) = self.scheduler.unit(run) else { return };
                 let test = self.index[&(unit.file, ordinal)];
                 if let Some(reporters) = &self.reporters {
-                    reporters.started(test, unit.retry, worker, started_at);
+                    reporters.started(test, unit.retry, worker, started_at, id.as_deref());
                 }
             }
             Message::Result { run, ordinal, attempt } => {
@@ -727,6 +748,11 @@ impl Runner<'_> {
                 }
                 self.retry(unit);
             }
+            Message::RunHooks { hooks } => {
+                if let Some(reporters) = &self.reporters {
+                    reporters.run_hooks(&hooks);
+                }
+            }
             Message::Pushback => self.scheduler.pushback(Instant::now()),
             Message::Stray { error } => {
                 self.reporter.notice("An error happened outside of any test");
@@ -741,17 +767,18 @@ impl Runner<'_> {
 
     fn record(&mut self, file: usize, ordinal: usize, mut attempt: Attempt, retry: u32) {
         let index = self.index[&(file, ordinal)];
+        let retrying = !attempt.ok && !attempt.conclusive && retry < self.retries(index) && !self.is_ending();
         if let Some(reporters) = &self.reporters {
             let shown = if retry == u32::MAX { self.tests[index].attempts.len() as u32 } else { retry };
-            reporters.result(index, shown, &attempt);
+            reporters.result(index, shown, &attempt, retrying);
         }
+        attempt.trace = None;
         // Reporters get the content of attachments. Our own report refers to files.
         for attachment in &mut attempt.attachments {
             if let Some(attachment) = attachment.as_object_mut() {
                 attachment.remove("body");
             }
         }
-        let retrying = !attempt.ok && retry < self.retries(index) && !self.is_ending();
         if self.config.fail_fast && !attempt.ok && !retrying && !self.stopped {
             self.stopped = true;
             self.skip_the_rest();
@@ -774,7 +801,7 @@ impl Runner<'_> {
             .filter(|&ordinal| {
                 let index = self.index[&(unit.file, ordinal)];
                 unit.retry < self.retries(index)
-                    && self.tests[index].attempts.last().is_some_and(|attempt| !attempt.ok)
+                    && self.tests[index].attempts.last().is_some_and(|attempt| !attempt.ok && !attempt.conclusive)
             })
             .collect();
         if failed.is_empty() || self.is_ending() {
@@ -845,6 +872,8 @@ impl Runner<'_> {
                     annotations: vec![],
                     attachments: vec![],
                     expected_status: None,
+                    conclusive: true,
+                    trace: None,
                 };
                 self.record(unit.file, suspect, attempt, u32::MAX);
                 unit.tests.retain(|&ordinal| ordinal != suspect && !reported.contains(&ordinal));
@@ -952,7 +981,7 @@ impl Runner<'_> {
         }
         if self.tests.is_empty() && self.errors.is_empty() {
             println!("No tests matched");
-            return Ok(1);
+            return Ok(i32::from(!self.config.pass_with_no_tests));
         }
         Ok(i32::from(totals.failed > 0 || !self.errors.is_empty()))
     }

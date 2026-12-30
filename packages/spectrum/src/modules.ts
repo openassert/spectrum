@@ -179,10 +179,15 @@ function commonInstance(url: string, { kind, code, imports, path }: CompiledModu
   common.loaded = true;
   instance.done = true;
   const value = common.exports;
-  for (const name of kind === 'commonJs' && value !== null && ['object', 'function'].includes(typeof value) ? Object.keys(value as object) : []) {
-    Object.defineProperty(exports, name, { enumerable: true, get: () => (value as Namespace)[name] });
+  const isObject = kind === 'commonJs' && value !== null && ['object', 'function'].includes(typeof value);
+  // Like Node, except where imports stand for `require`: then a file that was compiled from a module keeps its own default.
+  const keepsDefault = requirePackages && isObject && Boolean((value as Namespace).__esModule);
+  for (const name of isObject ? Object.keys(value as object) : []) {
+    if (name !== 'default') {
+      Object.defineProperty(exports, name, { enumerable: true, get: () => (value as Namespace)[name] });
+    }
   }
-  Object.defineProperty(exports, 'default', { enumerable: true, value });
+  Object.defineProperty(exports, 'default', { enumerable: true, get: () => (keepsDefault ? (value as Namespace).default : value) });
   return instance;
 }
 

@@ -30,8 +30,17 @@ export interface Config {
   preload: string[];
   globalSetup: string | null;
   globalTeardown: string | null;
-  cucumber: { worldParameters: Record<string, unknown>; require: string[] } | null;
+  cucumber: {
+    worldParameters: Record<string, unknown>;
+    require: string[];
+    format: { name: string; /** A file. The terminal if there is none. */ target: string | null; path: string | null }[];
+    /** A path if they come from a module. */
+    formatOptions: Record<string, any> | string;
+  } | null;
 }
+
+/** Whether somebody wants to hear about every test. */
+export const isFollowed = ({ reporter, cucumber }: Config): boolean => reporter.length > 0 || Boolean(cucumber?.format.length);
 
 /** The equivalent of one worker process: own module copies, own globals, own worker fixtures. */
 export interface Slot {
