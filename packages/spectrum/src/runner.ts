@@ -2,7 +2,7 @@
 import { Deadline } from './clock.ts';
 import { runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
-import { reportError, SkipError } from './errors.ts';
+import { readable, reportError, SkipError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { FixtureStore, parameterNames } from './fixtures.ts';
 import type { Fixture, Invoke } from './fixtures.ts';
@@ -157,7 +157,7 @@ export class RunningTest {
     return (...failure) => {
       if (failure.length > 0) {
         const [error] = failure;
-        step.error = error instanceof Error ? `${error.name}: ${error.message}`.split('\n')[0] : String(error);
+        step.error = error instanceof Error ? `${error.name}: ${readable(error.message, error)}`.split('\n')[0] : String(error);
       }
       step.duration = Math.round(performance.now() - startedAt);
       this.openSteps = this.openSteps.filter(open => open !== step);

@@ -5,7 +5,10 @@ import { relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 
+import { UNNAMED } from './modules.ts';
 import type { CompiledModule } from './modules.ts';
+
+interface Origin { map: string; /** What each import is called in the source, if it is not the name that the other module gives it. */ names: Record<string, string>[] }
 
 export interface ReportedError {
   /** The error's class. Empty when something else than an error was thrown. */
@@ -25,7 +28,7 @@ export class SkipError extends Error {}
 let modules = new Map<string, CompiledModule>();
 let root = '';
 let mapFile = '';
-let mapSources: Record<string, string> | undefined;
+let origins: Record<string, Origin> | undefined;
 let runtime = { url: '', path: '' };
 const maps = new Map<string, SourceMap | null>();
 
@@ -35,13 +38,17 @@ export function configureErrors(options: { modules: Map<string, CompiledModule>;
   runtime = { url: url.href, path: fileURLToPath(url) };
 }
 
-/** Parsed on first use only, since most runs have no failures. */
+/** Read on first use only, since most runs have no failures. */
+function originOf(url: string): Origin | undefined {
+  const module = modules.get(url);
+  origins ??= module && JSON.parse(readFileSync(mapFile, 'utf8')) as Record<string, Origin>;
+  return module && origins?.[module.path];
+}
+
 function sourceMap(url: string): SourceMap | null {
   let map = maps.get(url);
   if (map === undefined) {
-    const module = modules.get(url);
-    mapSources ??= module && JSON.parse(readFileSync(mapFile, 'utf8')) as Record<string, string>;
-    const json = module && mapSources?.[module.path];
+    const json = originOf(url)?.map;
     map = json ? new SourceMap(JSON.parse(json)) : null;
     maps.set(url, map);
   }
@@ -63,6 +70,24 @@ export function originalPosition(url: string, line: number, column: number): Fra
 const FRAME = /((?:file:\/\/|\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)/;
 
 const urlOf = (address: string): string => (address.startsWith('file:') ? address : pathToFileURL(address).href);
+
+/** What Node says about an error, with the names from the source. It quotes the compiled code, which numbers its imports. */
+export function readable(message: string, error: Error): string {
+  if (!message.includes('__vite_ssr_')) {
+    return message;
+  }
+  // Only Node's own errors are sure to come from where they quote.
+  const match = error instanceof TypeError || error instanceof ReferenceError ? FRAME.exec(String(error.stack).replace(message, '')) : null;
+  const names = match ? originOf(urlOf(match[1]))?.names : undefined;
+  return message
+    .replace(/\(0 , (__vite_ssr_import_\d+__(?:\.[\w$]+)?)\)/g, '$1')
+    .replace(/__vite_ssr_import_(\d+)__(?:\.([\w$]+))?/g, (_, index: string, name?: string) => {
+      const { '*': namespace, ...others } = names?.[Number(index)] ?? {};
+      return namespace ? [namespace, name].filter(Boolean).join('.') : others[name!] ?? name ?? 'import';
+    })
+    .replaceAll(UNNAMED, 'default')
+    .replaceAll('__vite_ssr_import_meta__', 'import.meta');
+}
 
 /** Where compiled code called a function of the runner. */
 export function callerFrame(below: Function): { url: string; line: number; column: number } | undefined {
@@ -116,7 +141,7 @@ function originalLine(line: string): string {
   const url = urlOf(match[1]);
   const { path, line: row, column } = originalPosition(url, Number(match[2]), Number(match[3]))
     ?? { path: fileURLToPath(url), line: match[2], column: match[3] };
-  return line.replace(match[0], `${path}:${row}:${column}`);
+  return line.replace(match[0], `${path}:${row}:${column}`).replace(UNNAMED, 'default');
 }
 
 const isCall = (line: string): boolean => /^\s*at /.test(line);
@@ -134,7 +159,8 @@ export function describeError(error: Error): string {
       parts.push(String(each));
       break;
     }
-    const lines = String(each.stack || each.message).split('\n').filter(line => !isCall(line) || !isForeign(line));
+    const { message } = each;
+    const lines = String(each.stack || message).replace(message, () => readable(message, each as Error)).split('\n').filter(line => !isCall(line) || !isForeign(line));
     // From where the runner called the project.
     if (/^\s+at new Promise \(<anonymous>\)$/.test(lines.at(-1)!)) {
       lines.pop();
@@ -160,9 +186,10 @@ export function reportError(thrown: unknown): ReportedError {
     return { name: '', message: `Thrown: ${inspect(thrown)}`, snippet: '', stack: '', location: null, position: null };
   }
   const name = thrown.name && thrown.name !== 'Error' ? `${thrown.name}: ` : '';
-  let message = thrown.message.startsWith(name) ? thrown.message : name + thrown.message;
+  const text = readable(thrown.message, thrown);
+  let message = text.startsWith(name) ? text : name + text;
   for (let cause = thrown.cause, depth = 0; cause !== undefined && depth < 5; depth += 1) {
-    message += `\nCause: ${cause instanceof Error ? cause.message : inspect(cause)}`;
+    message += `\nCause: ${cause instanceof Error ? readable(cause.message, cause) : inspect(cause)}`;
     cause = cause instanceof Error ? cause.cause : undefined;
   }
   const raw = String(thrown.stack ?? '');

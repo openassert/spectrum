@@ -172,3 +172,36 @@ test('a run can stop at the first test that fails for good', async t => {
   assert.equal(code, 1);
   assert.deepEqual(outcome, { flaky: 'flaky', broken: 'failed', 'never starts': 'didNotRun' });
 });
+
+test('errors name imports as the source does', async t => {
+  const root = project(t, {
+    'lib.ts': `export const some: any = { list: 1 }, more: any = {}; export default some;`,
+    'unnamed.ts': `export default () => { throw new Error('unnamed'); };`,
+    'a.spec.ts': `${head}
+      import def, { some, more as other } from './lib';
+      import * as all from './lib';
+      import unnamed from './unnamed';
+      test('named', () => { some(); });
+      test('member', () => { some.missing(); });
+      test('renamed', () => { other.missing(); });
+      test('default', () => { def.missing(); });
+      test('namespace', () => { (all as any).missing(); });
+      test('value', () => { for (const each of some.list) each; });
+      test('cause', () => { try { def.missing(); } catch (cause) { throw new Error('outer', { cause }); } });
+      test('step', () => test.step('inner', () => { def.missing(); }));
+      test('quoted', () => { try { all.some.missing(); } catch (error) { throw new Error('Failed: ' + (error as Error).message); } });
+      test('unnamed', () => { unnamed(); });`
+  });
+  const { test: find } = await run(root);
+  const [message, stack] = ['message', 'stack'].map(key => name => find(name).attempts[0].errors[0][key]);
+  assert.equal(message('named'), 'TypeError: some is not a function');
+  assert.equal(message('member'), 'TypeError: some.missing is not a function');
+  assert.equal(message('renamed'), 'TypeError: other.missing is not a function');
+  assert.equal(message('default'), 'TypeError: def.missing is not a function');
+  assert.equal(message('namespace'), 'TypeError: all.missing is not a function');
+  assert.match(message('value'), /^TypeError: some\.list is not iterable/);
+  assert.equal(message('cause'), 'outer\nCause: def.missing is not a function');
+  assert.equal(find('step').attempts[0].steps[0].error, 'TypeError: def.missing is not a function');
+  assert.equal(message('quoted'), 'Failed: some.missing is not a function');
+  assert.match(stack('unnamed'), /at default \(.*unnamed\.ts:1:/);
+});

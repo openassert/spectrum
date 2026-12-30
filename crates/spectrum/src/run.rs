@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::{
-    compile::{Compiler, Module, PACKAGE},
+    compile::{Compiler, Module, Origin, PACKAGE},
     config::{Cli, Config},
     cucumber::{self, Suite},
     discover,
@@ -50,7 +50,7 @@ struct Manifest<'a> {
     config: &'a Config,
     globals: &'a std::collections::BTreeSet<String>,
     modules: &'a BTreeMap<PathBuf, Module>,
-    /// The file with the source maps.
+    /// The file with what leads back to the sources.
     maps: &'a Path,
 }
 
@@ -173,7 +173,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         modules: &graph.modules,
         maps: &maps,
     };
-    let sources: BTreeMap<&PathBuf, &str> = graph.modules.iter().map(|(path, module)| (path, module.map.as_str())).collect();
+    let sources: BTreeMap<&PathBuf, &Origin> = graph.modules.iter().map(|(path, module)| (path, &module.origin)).collect();
     let (written, maps_written) = rayon::join(
         || std::fs::write(&manifest, serde_json::to_vec(&content)?),
         || std::fs::write(&maps, serde_json::to_vec(&sources)?),

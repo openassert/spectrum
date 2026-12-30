@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { createRequire, enableCompileCache, registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Next to the manifest, in the project. Node's default is a folder in the system's temporary
 // directory, which other users of the machine may be able to create first and fill with their code.
@@ -45,6 +45,12 @@ registerHooks({
     const url = parentURL === undefined ? undefined : ownEntries.get(specifier);
     if (url) {
       return { url, format: 'module', shortCircuit: true };
+    }
+    // Files that Node loads itself, such as those from `createRequire`, still import like the rest of the project.
+    const target = fromProject ? undefined : modules.get(parentURL)?.imports.get(specifier);
+    if (target) {
+      // `require` takes paths, not addresses.
+      return next(context.conditions?.includes('require') ? fileURLToPath(target) : target, context);
     }
     try {
       return next(specifier, { ...context, parentURL });

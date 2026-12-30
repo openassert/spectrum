@@ -1,5 +1,6 @@
 // Loads the modules that the Rust side compiled. V8 compiles each of them once per process, as a
 // function. That function runs once per slot, so slots share the code but none of the state.
+import { existsSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -17,10 +18,10 @@ export interface CompiledModule {
 
 type Namespace = Record<string, unknown>;
 type Import = (specifier: string, details?: { importedNames?: string[] }) => Namespace | Promise<Namespace>;
-type Require = ((specifier: string) => unknown) & { resolve: (specifier: string) => string };
+type Require = ((specifier: string) => unknown) & Pick<NodeJS.Require, 'resolve' | 'cache' | 'main'>;
 type Body = (
   exports: Namespace, meta: object, load: Import, loadLater: (specifier: unknown, options?: ImportCallOptions) => Promise<Namespace>,
-  exportAll: (source: Namespace) => void, require: Require, filename: string, dirname: string
+  exportAll: (source: Namespace) => void, require?: Require, module?: CommonModule, filename?: string, dirname?: string
 ) => Promise<void>;
 type CommonBody = (exports: unknown, require: Require, module: CommonModule, filename: string, dirname: string) => void;
 interface CommonModule { exports: unknown; id: string; filename: string; loaded: boolean }
@@ -41,9 +42,12 @@ interface Instance {
 export type Instances = Map<string, Instance>;
 
 const PARAMETERS = '__vite_ssr_exports__, __vite_ssr_import_meta__, __vite_ssr_import__, __vite_ssr_dynamic_import__, __vite_ssr_exportAll__';
-// Modules that are written for a compiler to CommonJS expect the last three. Others may define them again, in the inner block.
-const HEAD = `(async function (${PARAMETERS}, require, __filename, __dirname) {"use strict";{`;
+const HEAD = `(async function (${PARAMETERS}) {"use strict";{`;
+// Modules that are written for a compiler to CommonJS expect more. They may define the same names again, in the inner block.
+const COMPILED_HEAD = `(async function (${PARAMETERS}, require, module, __filename, __dirname) {"use strict";{`;
 const COMMON_HEAD = '(function (exports, require, module, __filename, __dirname) {';
+/** What a default export without a name is called in compiled code. */
+export const UNNAMED = '__vite_ssr_export_default__';
 /** Tells the resolve hook in `bootstrap.js` which module an import comes from. */
 export const FROM = 'spectrum-from:';
 
@@ -92,7 +96,7 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
   if (module.kind !== 'module') {
     return commonInstance(url, module, instances);
   }
-  const body = bodyOf<Body>(url, module.code, HEAD, '}})');
+  const body = bodyOf<Body>(url, module.code, requirePackages ? COMPILED_HEAD : HEAD, '}})');
   const exports: Namespace = Object.create(null, { [Symbol.toStringTag]: { value: 'Module' } });
   const { promise: finished, resolve: finish, reject: fail } = Promise.withResolvers<void>();
   const instance: Instance = { exports, finished, done: false, followers: [] };
@@ -133,11 +137,13 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
       return importPackage(name, url);
     }
     const target = module.imports.get(name) ?? resolve(name, url);
-    if (modules.has(target)) {
-      return evaluated(instanceOf(target, instances));
+    // There is one copy for each slot, whatever comes after the path.
+    const [address] = target.split(/[?#]/);
+    if (modules.has(address)) {
+      return evaluated(instanceOf(address, instances));
     }
-    if (/^file:.*\.[mc]?tsx?$/.test(target) && !target.includes('/node_modules/')) {
-      throw new Error(`${fileURLToPath(target)} is imported by a computed path, so it was not compiled. `
+    if (/^file:.*\.[mc]?tsx?$/.test(address) && !address.includes('/node_modules/') && existsSync(fileURLToPath(address))) {
+      throw new Error(`${fileURLToPath(address)} is imported by a computed path, so it was not compiled. `
         + 'Add a pattern that matches it to "include" in spectrum.config.json.');
     }
     return runPackage(() => import(target, options));
@@ -150,12 +156,38 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
   };
   // Whoever imports the module reports the error.
   finished.catch(() => {});
-  body(exports, meta, load, loadLater, source => exportAll(instance, source), requireFrom(url, module, instances), path, meta.dirname).then(() => {
+  const extra: Parameters<Body> extends [any, any, any, any, any, ...infer Extra] ? Extra : never = requirePackages
+    ? [requireFrom(url, module, instances), { exports, id: path, filename: path, loaded: false }, path, meta.dirname]
+    : [];
+  body(exports, meta, load, loadLater, source => exportAll(instance, source), ...extra).then(() => {
     instance.done = true;
+    complete(exports);
     instance.followers.splice(0).forEach(follower => exportAll(follower, exports));
     finish();
   }, fail);
   return instance;
+}
+
+/** Gives a module that has run the order and names that it would have in Node. */
+function complete(exports: Namespace): void {
+  // Tests may be made from a list of what a module exports.
+  const names = Object.keys(exports);
+  const sorted = names.toSorted();
+  if (names.some((name, index) => name !== sorted[index])) {
+    for (const name of sorted) {
+      const property = Object.getOwnPropertyDescriptor(exports, name)!;
+      delete exports[name];
+      Object.defineProperty(exports, name, property);
+    }
+  }
+  try {
+    const { default: value } = exports;
+    if (typeof value === 'function' && value.name === UNNAMED) {
+      Object.defineProperty(value, 'name', { value: 'default', configurable: true });
+    }
+  } catch {
+    // It comes from a module that has to wait for this one.
+  }
 }
 
 /** JSON and CommonJS, which are complete as soon as they ran. */
@@ -205,7 +237,12 @@ function requireFrom(url: string, { imports }: Pick<CompiledModule, 'imports'>, 
     }
     return common ? common.exports : exports;
   };
-  return Object.assign(require, { resolve: (specifier: string) => nodes().resolve(specifier) });
+  return Object.defineProperties(require, {
+    resolve: { get: () => nodes().resolve },
+    cache: { get: () => nodes().cache },
+    // No file of the project is what was started. In a module this must also differ from a `module` that is not there.
+    main: { value: null }
+  }) as unknown as Require;
 }
 
 const resolve = (specifier: string, from: string): string => import.meta.resolve(FROM + JSON.stringify([specifier, from]));
@@ -282,6 +319,9 @@ function exportAll(instance: Instance, source: Namespace): void {
     }
   }
   if (added) {
+    if (instance.done) {
+      complete(exports);
+    }
     followers.forEach(follower => exportAll(follower, exports));
   }
 }

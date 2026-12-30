@@ -415,6 +415,7 @@ test('files listed under `require` get what packages offer to `require`', async 
     import { onlyModule } from 'only-module';
     import { version } from 'callable/package.json';
     import compiled, { extra } from '../lib/compiled.cjs';
+    import { started, folder } from '../lib/start';
     Then('packages are right', async () => {
       assert.deepEqual([${kind === 'require' ? 'compiled' : '(compiled as any).default'}, extra], ['own default', 1]);
       assert.deepEqual([build, all.build, (await import('dual')).build], ['${kind}', '${kind}', '${kind}']);
@@ -423,6 +424,7 @@ test('files listed under `require` get what packages offer to `require`', async 
       assert.equal(callable(), 'called');
       assert.equal(onlyModule, 1);
       assert.equal(version, '1.0.0');
+      assert.deepEqual([started, folder], [false, '${kind === 'require' ? 'lib' : 'none'}']);
     });`;
   const files = kind => ({
     'node_modules/dual/package.json': '{ "exports": { "require": "./r.js", "import": "./i.mjs" } }',
@@ -434,6 +436,9 @@ test('files listed under `require` get what packages offer to `require`', async 
     'node_modules/only-module/package.json': '{ "type": "module", "exports": { "import": "./index.js" } }',
     'node_modules/only-module/index.js': `export const onlyModule = await 1;`,
     'lib/compiled.cjs': `Object.defineProperty(exports, '__esModule', { value: true }); exports.default = 'own default'; exports.extra = 1;`,
+    'lib/start.ts': `declare const require: any, module: any, __dirname: string;
+      export const started = typeof require !== 'undefined' && require.main === module;
+      export const folder = typeof __dirname === 'string' ? __dirname.split(/[\\\\/]/).pop() : 'none';`,
     'features/a.feature': 'Feature: F\n  Scenario: s\n    Then packages are right',
     'steps/a.ts': step(kind)
   });

@@ -11,12 +11,16 @@ use std::{
 use anyhow::Result;
 use globset::GlobSet;
 use oxc::{
-    allocator::Allocator,
-    ast::ast::{
-        Argument, AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
-        ImportDeclaration, ImportExpression, SimpleAssignmentTarget, StringLiteral, UpdateExpression,
+    allocator::{Allocator, CloneIn, TakeIn},
+    ast::{
+        builder::AstBuilder,
+        ast::{
+            Argument, AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+            ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, Program, SimpleAssignmentTarget, Statement, StringLiteral,
+            TaggedTemplateExpression, UpdateExpression,
+        },
     },
-    ast_visit::{Visit, walk},
+    ast_visit::{Visit, VisitMut, walk, walk_mut},
     codegen::{Codegen, CodegenOptions},
     parser::Parser,
     semantic::SemanticBuilder,
@@ -41,6 +45,14 @@ pub enum Kind {
     Json,
 }
 
+/// What leads from compiled code back to the source.
+#[derive(Debug, Default, Serialize)]
+pub struct Origin {
+    pub map: String,
+    /// What each import is called in the source, by the name that the other module gives it. Only if they differ.
+    pub names: Vec<BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Module {
     pub kind: Kind,
@@ -48,7 +60,7 @@ pub struct Module {
     pub code: String,
     /// Only needed for errors, so it is not part of what every process reads.
     #[serde(skip)]
-    pub map: String,
+    pub origin: Origin,
     /// Import specifier to absolute path. Anything missing here is left to Node.
     pub imports: BTreeMap<String, PathBuf>,
     pub shared: bool,
@@ -142,20 +154,28 @@ impl<'c> Compiler<'c> {
             let module = Module { kind: Kind::Json, code: source, shared, ..Module::default() };
             return Ok(Compiled::Module(module, BTreeSet::new()));
         }
-        let Ok(source_type) = SourceType::from_path(path) else { return Ok(Compiled::External) };
+        let Ok(mut source_type) = SourceType::from_path(path) else { return Ok(Compiled::External) };
+        if extension == "js" && in_module_package(path) {
+            source_type = source_type.with_module(true);
+        }
 
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, source_type).parse();
+        let mut parsed = Parser::new(&allocator, &source, source_type).parse();
+        if source_type.is_unambiguous() && !parsed.diagnostics.is_empty() {
+            // Such as an `await` outside of functions. As in Node, that alone makes a file a module.
+            let module = Parser::new(&allocator, &source, source_type.with_module(true)).parse();
+            if module.diagnostics.is_empty() {
+                parsed = module;
+            }
+        }
         let fail = |diagnostics: Vec<String>| {
             anyhow::anyhow!("{}\n{}", relative.display(), diagnostics.join("\n"))
         };
         if !parsed.diagnostics.is_empty() {
             return Err(fail(parsed.diagnostics.iter().map(|d| format!("{:?}", d.clone().with_source_code(source.clone()))).collect()));
         }
-        let has_module_syntax = parsed.module_record.as_ref().is_some_and(|record| record.has_module_syntax);
-        let common_js = matches!(extension, "cjs" | "cts") || (extension == "js" && !has_module_syntax);
-
         let mut program = parsed.program;
+        let common_js = matches!(extension, "cjs" | "cts") || (extension == "js" && !program.source_type.is_module());
         let scoping = SemanticBuilder::new()
             .with_excess_capacity(2.0)
             .with_enum_eval(true)
@@ -178,7 +198,10 @@ impl<'c> Compiler<'c> {
             .filter_map(|specifier| Some((specifier.clone(), self.resolve(path, &specifier)?)))
             .collect();
 
+        let mut names = vec![];
         if !common_js {
+            prepare_imports(&allocator, &mut program);
+            names = import_names(&program);
             ModuleRunnerTransform::new().transform(&allocator, &mut program, transformed.scoping);
         }
         let printed = Codegen::new()
@@ -189,7 +212,7 @@ impl<'c> Compiler<'c> {
             .build(&program);
         let map = printed.map.map(|map| map.to_json_string()).unwrap_or_default();
         let kind = if common_js { Kind::CommonJs } else { Kind::Module };
-        let module = Module { kind, code: printed.code, map, imports, shared };
+        let module = Module { kind, code: printed.code, origin: Origin { map, names }, imports, shared };
         Ok(Compiled::Module(module, scan.globals))
     }
 
@@ -245,6 +268,70 @@ fn is_package_import(specifier: &str, path: &Path) -> bool {
     let depth = if specifier.starts_with('@') { 2 } else { 1 };
     let name: Vec<&str> = specifier.split('/').take(depth).collect();
     path.to_string_lossy().replace('\\', "/").contains(&format!("node_modules/{}/", name.join("/")))
+}
+
+/// Whether the next `package.json` makes its `.js` files modules.
+fn in_module_package(path: &Path) -> bool {
+    let package = path.ancestors().skip(1).find_map(|folder| std::fs::read(folder.join("package.json")).ok());
+    package
+        .and_then(|content| serde_json::from_slice::<serde_json::Value>(&content).ok())
+        .is_some_and(|package| package["type"] == "module")
+}
+
+/// Rewrites what `ModuleRunnerTransform` would get wrong.
+fn prepare_imports<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    // It forgets `a` in `import a, * as b`, so that becomes two imports.
+    let mut index = 0;
+    while index < program.body.len() {
+        if let Statement::ImportDeclaration(import) = &mut program.body[index]
+            && let Some([ImportDeclarationSpecifier::ImportDefaultSpecifier(_), ImportDeclarationSpecifier::ImportNamespaceSpecifier(_)]) =
+                import.specifiers.as_ref().map(|specifiers| specifiers.as_slice())
+        {
+            let mut other = import.clone_in_with_semantic_ids(allocator);
+            import.specifiers.iter_mut().for_each(|specifiers| specifiers.truncate(1));
+            other.specifiers.iter_mut().for_each(|specifiers| _ = specifiers.remove(0));
+            index += 1;
+            program.body.insert(index, Statement::ImportDeclaration(other));
+        }
+        index += 1;
+    }
+    Tags(AstBuilder::from_program(allocator, program)).visit_program(program);
+}
+
+/// Imports become properties, so an imported tag of a template would be called as a method. `(0, tag)` prevents that.
+struct Tags<'a>(AstBuilder<'a>);
+
+impl<'a> VisitMut<'a> for Tags<'a> {
+    fn visit_tagged_template_expression(&mut self, it: &mut TaggedTemplateExpression<'a>) {
+        if let Expression::Identifier(tag) = &it.tag {
+            let span = tag.span;
+            let zero = Expression::new_numeric_literal(span, 0.0, None, &self.0);
+            let tag = it.tag.take_in(&self.0);
+            it.tag = Expression::new_sequence_expression(span, [zero, tag], &self.0);
+        }
+        walk_mut::walk_tagged_template_expression(self, it);
+    }
+}
+
+/// Errors quote the compiled code, which counts imports instead of naming them.
+fn import_names(program: &Program) -> Vec<BTreeMap<String, String>> {
+    let names = |import: &ImportDeclaration| {
+        let specifiers = import.specifiers.iter().flatten().map(|specifier| match specifier {
+            ImportDeclarationSpecifier::ImportSpecifier(it) => (it.imported.name().to_string(), it.local.name.to_string()),
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(it) => ("default".to_string(), it.local.name.to_string()),
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(it) => ("*".to_string(), it.local.name.to_string()),
+        });
+        specifiers.filter(|(imported, local)| imported != local).collect()
+    };
+    program
+        .body
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::ImportDeclaration(import) => Some(names(import)),
+            Statement::ExportAllDeclaration(_) | Statement::ExportFromDeclaration(_) => Some(BTreeMap::new()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
