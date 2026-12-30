@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use anyhow::{Context, Result, bail};
@@ -13,7 +14,7 @@ use serde_json::Value;
 #[derive(Parser, Debug, Default)]
 #[command(name = "spectrum", version, about = "A fast, concurrent API test runner")]
 pub struct Cli {
-    /// Only run files whose path contains one of these strings. Scenarios can be named by line, as in `a.feature:12`
+    /// Only run these files, or those whose path contains the text. A line selects what it declares, as in `a.spec.ts:12`
     pub filters: Vec<String>,
     /// Project root
     #[arg(long, default_value = ".")]
@@ -42,13 +43,22 @@ pub struct Cli {
     /// Start no more tests after the first one that failed for good
     #[arg(long)]
     pub fail_fast: bool,
+    /// Fail when a test is marked with `.only`
+    #[arg(long)]
+    pub forbid_only: bool,
+    /// Only run one part of the tests, as in `2/3`, so that several machines can share them
+    #[arg(long, value_name = "PART/PARTS")]
+    pub shard: Option<Shard>,
     /// Test timeout in milliseconds
     #[arg(long)]
     pub timeout: Option<u64>,
     /// Write a JSON report to this path
     #[arg(long, value_name = "PATH")]
     pub json: Option<PathBuf>,
-    /// List the selected tests without running them
+    /// Where to save attachments of failed tests, instead of the folder from the config
+    #[arg(long, value_name = "PATH")]
+    pub output_dir: Option<PathBuf>,
+    /// List the selected tests without running them. Together with `--json` also as a file
     #[arg(long)]
     pub list: bool,
     /// Print every test as it finishes
@@ -57,9 +67,45 @@ pub struct Cli {
     /// Leave results to the reporters from the config
     #[arg(short, long, conflicts_with = "verbose")]
     pub quiet: bool,
+    /// Print what each test wrote once it ends, also if it passed and with --quiet
+    #[arg(long)]
+    pub print_output: bool,
     /// Succeed when no test is selected
     #[arg(long)]
     pub pass_with_no_tests: bool,
+}
+
+/// One of several equal parts of all tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Shard {
+    pub current: usize,
+    pub total: usize,
+}
+
+impl FromStr for Shard {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let parts = text.split_once('/').and_then(|(current, total)| Some((current.parse().ok()?, total.parse().ok()?)));
+        match parts {
+            Some((current, total)) if (1..=total).contains(&current) => Ok(Self { current, total }),
+            _ => Err("expected something like 2/3, with a first number from 1 to the second one".into()),
+        }
+    }
+}
+
+impl Shard {
+    /// Deals out tests like cards. That keeps parts even, and long files do not end up in one part.
+    pub fn takes(self, position: usize) -> bool {
+        position % self.total == self.current - 1
+    }
+}
+
+/// Where a test or a group of tests is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Position {
+    pub line: u32,
+    pub column: Option<u32>,
 }
 
 /// Caps how many matching tests run at once, for example tests that share a small user pool.
@@ -223,6 +269,16 @@ pub struct Config {
     pub exclusive: Option<String>,
     /// Starts no more tests after the first one that failed for good.
     pub fail_fast: bool,
+    /// Fails when a test is marked with `.only`.
+    pub forbid_only: bool,
+    #[serde(skip_deserializing)]
+    pub shard: Option<Shard>,
+    /// Spec files of which only some lines were asked for.
+    #[serde(skip_deserializing)]
+    pub lines: BTreeMap<PathBuf, Vec<Position>>,
+    /// The spec or feature files that were asked for. Only filled in for the global setup.
+    #[serde(skip_deserializing)]
+    pub files: Vec<PathBuf>,
     pub backoff: Backoff,
     /// Import specifiers to replace. The value `@openassert/spectrum` means the runner's own API.
     pub alias: BTreeMap<String, String>,
@@ -243,6 +299,8 @@ pub struct Config {
     pub reporter: Vec<ReporterConfig>,
     /// Leaves results to the reporters.
     pub quiet: bool,
+    /// Prints what each test wrote, not only that of failed ones.
+    pub print_output: bool,
     pub pass_with_no_tests: bool,
     #[serde(skip_deserializing)]
     pub version: &'static str,
@@ -271,6 +329,10 @@ impl Default for Config {
             limits: vec![],
             exclusive: None,
             fail_fast: false,
+            forbid_only: false,
+            shard: None,
+            lines: BTreeMap::new(),
+            files: vec![],
             backoff: Backoff::default(),
             alias: BTreeMap::new(),
             include: vec![],
@@ -281,6 +343,7 @@ impl Default for Config {
             global_teardown: None,
             reporter: vec![],
             quiet: false,
+            print_output: false,
             pass_with_no_tests: false,
             version: env!("CARGO_PKG_VERSION"),
             output_dir: "test-results".into(),
@@ -315,7 +378,13 @@ impl Config {
             config.timeout = value;
         }
         config.quiet |= cli.quiet;
+        config.print_output |= cli.print_output;
         config.fail_fast |= cli.fail_fast;
+        config.forbid_only |= cli.forbid_only;
+        config.shard = cli.shard;
+        if let Some(path) = &cli.output_dir {
+            config.output_dir.clone_from(path);
+        }
         config.pass_with_no_tests |= cli.pass_with_no_tests;
         if let Some(tags) = &cli.tags {
             let Some(cucumber) = &mut config.cucumber else { bail!("--tags selects scenarios, but the config has no \"cucumber\" part. Use --grep for tests.") };
@@ -371,6 +440,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn shards_share_all_tests_evenly() {
+        let shards: Vec<Shard> = ["1/3", "2/3", "3/3"].iter().map(|text| text.parse().unwrap()).collect();
+        for position in 0..10 {
+            assert_eq!(shards.iter().filter(|shard| shard.takes(position)).count(), 1);
+        }
+        for text in ["", "1", "0/2", "3/2", "1/0", "a/b", "-1/2"] {
+            assert!(text.parse::<Shard>().is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn formats_are_read_like_cucumber_does() {

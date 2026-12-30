@@ -65,13 +65,20 @@ Windows (x64), so you do not need Rust.
 ```sh
 spectrum                      # run everything
 spectrum users orders         # only files whose path contains one of these
+spectrum users.spec.ts:42     # only the test, or the tests of the group, in this line
 spectrum --grep @smoke -j 120 # filter by title or tag, 120 tests at once
 spectrum --list               # show what would run
 spectrum --fail-fast          # start no more tests after the first failure
-spectrum --json report.json   # also write a report
+spectrum --shard 1/3          # one of three parts, for several machines
+spectrum --json report.json   # also write a report, or with --list the selection
 ```
 
+Several paths and lines add up. If a path names a file, only that file is meant.
+
 Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 when interrupted.
+
+After Ctrl-C or a `SIGTERM`, as CI servers send it to cancel a job, running tests may finish and clean up. No new test
+starts, and reporters and the global teardown still run. A second request more than a second later stops everything.
 
 `spectrum.config.json` is optional:
 
@@ -99,6 +106,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `limits` | | Cap how many matching tests run at once |
 | `exclusive` | | Matching tests run alone in a separate process, for CPU-heavy work |
 | `failFast` | `false` | Start no more tests after the first one that failed, also `--fail-fast` |
+| `forbidOnly` | `false` | Fail when a test is marked with `.only`, for CI. Also `--forbid-only` |
 | `backoff` | on for 429 and 503 | Lower the concurrency while the backend is overloaded |
 | `use` | | Fixture options for every test |
 | `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
@@ -106,11 +114,12 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
 | `reporter` | | Your own reporters, see below |
 | `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
+| `printOutput` | `false` | Print what each test wrote once it ends, also if it passed and with `quiet`. Also `--print-output` |
 | `passWithNoTests` | `false` | Succeed when no test is selected, also `--pass-with-no-tests` |
 | `alias` | | Replace import specifiers, in your code and in packages |
 | `shared` | | Project modules that all slots of a process share |
 | `cucumber` | | Run Cucumber features instead of specs, see below |
-| `outputDir` | `test-results` | Attachments of failed tests |
+| `outputDir` | `test-results` | Attachments of failed tests, also `--output-dir` |
 | `hangTimeout` | 60000 | Replace a Node process that is silent for this long |
 
 ## Global setup
@@ -134,6 +143,7 @@ export default async function setup(config: GlobalConfig) {
 - When the setup fails, no test and no teardown runs, and the exit code is 2.
 - A file without a default function is treated as a plain script. It is finished when it has nothing left to wait for.
 - `--list` does not run the setup.
+- `config.files` has the spec files that were asked for, so the setup can prepare only what they need.
 
 ### Data that takes long to prepare
 
@@ -200,7 +210,7 @@ because imports of `@cucumber/cucumber` lead to spectrum's own implementation of
 
 ```sh
 spectrum --tags "@smoke and not @slow"  # instead of the tags from the config
-spectrum features/login.feature:12      # the scenario or example in this line
+spectrum features/login.feature:12:30   # the scenarios or examples in these lines
 spectrum --list                         # also names steps without a definition, or with several
 ```
 
@@ -239,7 +249,8 @@ are the same as in Cucumber:
 ```
 
 - They need `@cucumber/cucumber` 10 or later in your project, because its code runs them.
-- One that writes to the terminal replaces spectrum's own report. `--verbose` shows both.
+- One that writes to the terminal replaces spectrum's own report. `--verbose` shows both, and `printOutput` adds what the
+  scenarios wrote.
 - `formatOptions` can also be the path of a module that exports them, for options that JSON cannot express, such as
   regular expressions.
 - They run in a process of their own, beside the tests. The messages about a scenario's steps arrive when the scenario

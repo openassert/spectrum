@@ -1,7 +1,7 @@
 //! Finds spec files and other files by pattern.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -9,7 +9,7 @@ use anyhow::Result;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 
-use crate::config::Config;
+use crate::config::{Config, Position};
 
 pub fn glob_set(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
@@ -19,11 +19,53 @@ pub fn glob_set(patterns: &[String]) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 
-pub fn spec_files(config: &Config, filters: &[String]) -> Result<Vec<PathBuf>> {
+/// What the command line asks for: a file, or a part of paths, and maybe lines in it.
+pub struct Filter {
+    /// As it was given.
+    pub source: String,
+    text: String,
+    /// The file, if the text names one. Others may contain the same text in their path.
+    file: Option<PathBuf>,
+    /// As in `a.feature:12:30`. In spec files, the second number is a column.
+    pub numbers: Vec<u32>,
+}
+
+impl Filter {
+    pub fn parse(root: &Path, text: &str) -> Self {
+        let mut path = text;
+        let mut numbers = vec![];
+        while let Some((rest, number)) = path.rsplit_once(':') {
+            let Ok(number) = number.parse() else { break };
+            numbers.insert(0, number);
+            path = rest;
+        }
+        let file = dunce::canonicalize(root.join(path)).ok().filter(|file| file.is_file());
+        Self { source: text.to_string(), text: slashes(Path::new(path)).trim_start_matches("./").to_string(), file, numbers }
+    }
+
+    pub fn fits(&self, path: &Path) -> bool {
+        match &self.file {
+            Some(file) => file == path,
+            None => slashes(path).contains(&self.text),
+        }
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() }
+}
+
+/// Finds spec files, and notes the lines of those that are not wanted as a whole.
+pub fn spec_files(config: &Config, filters: &[Filter], lines: &mut BTreeMap<PathBuf, Vec<Position>>) -> Result<Vec<PathBuf>> {
     let mut files = find(&config.test_dir, &config.test_match)?;
     files.retain(|path| {
-        let path = path.to_string_lossy();
-        filters.is_empty() || filters.iter().any(|filter| path.contains(filter.as_str()))
+        let fitting: Vec<&Filter> = filters.iter().filter(|filter| filter.fits(path)).collect();
+        if !fitting.is_empty() && fitting.iter().all(|filter| !filter.numbers.is_empty()) {
+            let positions = fitting.iter().map(|filter| Position { line: filter.numbers[0], column: filter.numbers.get(1).copied() });
+            lines.insert(path.clone(), positions.collect());
+        }
+        filters.is_empty() || !fitting.is_empty()
     });
     Ok(files)
 }

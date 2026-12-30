@@ -1,7 +1,7 @@
 // Runs the project's reporters in a process of their own and feeds them what the Rust side sees.
 import { relative } from 'node:path';
 
-import { connectToParent } from './connection.ts';
+import { connectToParent, ignoreSignals } from './connection.ts';
 import type { Config } from './context.ts';
 import type { RunHookRecord } from './cucumber.ts';
 import { reportError } from './errors.ts';
@@ -177,12 +177,12 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
     version: config.version,
     workers: config.concurrency,
     fullyParallel: true,
-    forbidOnly: false,
+    forbidOnly: config.forbidOnly,
     globalTimeout: 0,
     globalSetup: config.globalSetup,
     globalTeardown: config.globalTeardown,
     maxFailures: 0,
-    shard: null,
+    shard: config.shard,
     webServer: null,
     grep: project.grep,
     grepInvert: project.grepInvert,
@@ -206,7 +206,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   process.on('uncaughtException', complain);
   process.on('unhandledRejection', complain);
   // The parent decides when to stop, so that reporters can finish.
-  process.on('SIGINT', () => {});
+  ignoreSignals();
 
   /** One failing reporter neither stops the others nor the run. */
   function emit(call: (reporter: Reporter) => unknown): Promise<unknown>[] {
@@ -244,6 +244,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   }
 
   function begin(planned: PlannedTest[]): void {
+    fullConfig.metadata.actualWorkers = Math.min(config.concurrency, planned.filter(({ skip }) => !skip).length);
     tests = planned.map(test => {
       const place = { file: test.file, line: 0, column: 0 };
       const file = projectSuite.child('file', relative(testDir, test.file).replaceAll('\\', '/'), place);

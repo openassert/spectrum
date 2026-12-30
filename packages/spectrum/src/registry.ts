@@ -347,6 +347,7 @@ export const tagsOf = (test: Test): string[] => [
 ];
 
 export function collect(file: FileSuite, relativePath: string, config: Config): CollectedTest[] {
+  const wanted = config.lines[file.path];
   const only = file.tests.some(test => test.only || test.suite.chain.some(suite => suite.only));
   const include = config.grep ? new RegExp(config.grep) : undefined;
   const exclude = config.grepInvert ? new RegExp(config.grepInvert) : undefined;
@@ -385,6 +386,10 @@ export function collect(file: FileSuite, relativePath: string, config: Config): 
         expectedStatus: test.expectFailure ? 'failed' : 'passed'
       }
     };
-    return { collected, text };
-  }).filter(({ text }) => (include?.test(text) ?? true) && !exclude?.test(text)).map(({ collected }) => collected);
+    // The line of a group stands for all tests in it.
+    const named = !wanted || [test, ...chain].some(({ place }) => wanted.some(({ line, column }) => (
+      place.line === line && (column === null || place.column === column)
+    )));
+    return { collected, text, named };
+  }).filter(({ text, named }) => named && (include?.test(text) ?? true) && !exclude?.test(text)).map(({ collected }) => collected);
 }

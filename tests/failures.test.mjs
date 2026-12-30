@@ -205,3 +205,38 @@ test('errors name imports as the source does', async t => {
   assert.equal(message('quoted'), 'Failed: some.missing is not a function');
   assert.match(stack('unnamed'), /at default \(.*unnamed\.ts:1:/);
 });
+
+test('a syntax error is shown with its line', async t => {
+  const root = project(t, { 'src/broken.ts': `export const ok = 1;\nexport const text = 'never ends;\nexport const more = 2;`, 'a.spec.ts': `${head}import './src/broken'; test('x', () => {});` });
+  const { code, output } = await run(root);
+  assert.equal(code, 2);
+  assert.match(output, /src\/broken\.ts:2:21\nUnterminated string\n {3,}1 \| export const ok = 1;\n> {3,}2 \| export const text = 'never ends;\n\s+\| {21}\^\n {3,}3 \| /);
+  assert.doesNotMatch(output, /Diagnostic/);
+});
+
+test('whoever stops a whole group of processes still gets a clean end', { skip: process.platform === 'win32' }, async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      import { writeFileSync } from 'node:fs';
+      // Libraries that start browsers exit like this.
+      for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => process.exit(1));
+      const own = test.extend<{}, { account: number }>({ account: [async ({}, use) => { await use(1); writeFileSync('released', ''); }, { scope: 'worker' }] });
+      own('running', async ({ account }) => { console.log(account); await new Promise(resolve => setTimeout(resolve, 1500)); });
+      own('waiting', async ({ account }) => { console.log(account); });`,
+    'teardown.ts': `import { writeFileSync } from 'node:fs'; writeFileSync('torn-down', '');`,
+    'reporter.ts': `import { writeFileSync } from 'node:fs'; export default class { onEnd(result: any) { writeFileSync('reported', result.status); } }`
+  }, { concurrency: 1, globalTeardown: 'teardown.ts', reporter: ['./reporter.ts'] });
+  const { code, outcome, output } = await run(root, [], {
+    detached: true,
+    onStart: async child => {
+      await new Promise(resolve => setTimeout(resolve, 900));
+      process.kill(-child.pid, 'SIGTERM');
+      await new Promise(resolve => setTimeout(resolve, 200));
+      process.kill(-child.pid, 'SIGTERM');
+    }
+  });
+  assert.equal(code, 130, output);
+  assert.deepEqual(outcome, { running: 'passed', waiting: 'didNotRun' });
+  assert.ok(existsSync(join(root, 'released')) && existsSync(join(root, 'torn-down')), output);
+  assert.equal(readFileSync(join(root, 'reported'), 'utf8'), 'interrupted');
+});

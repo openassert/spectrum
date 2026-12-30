@@ -106,7 +106,7 @@ export interface FullConfig {
   globalSetup: string | null;
   globalTeardown: string | null;
   maxFailures: number;
-  shard: null;
+  shard: { current: number; total: number } | null;
   webServer: null;
   grep: RegExp;
   grepInvert: RegExp | null;

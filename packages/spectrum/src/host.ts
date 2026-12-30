@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
 
-import { connectToParent } from './connection.ts';
+import { connectToParent, ignoreSignals } from './connection.ts';
 import type { Connection } from './connection.ts';
 import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
@@ -147,7 +147,7 @@ class Host {
       exit(code);
     }) as typeof process.exit;
     // The parent decides when to stop, so that running tests can clean up.
-    process.on('SIGINT', () => {});
+    ignoreSignals();
   }
 
   private async execute(command: Command): Promise<void> {

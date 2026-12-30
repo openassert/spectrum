@@ -27,6 +27,12 @@ export interface Config {
   backoff: { enabled: boolean; statuses: number[] };
   use: Record<string, unknown>;
   outputDir: string;
+  forbidOnly: boolean;
+  shard: { current: number; total: number } | null;
+  /** By spec file, if only some lines of it were asked for. */
+  lines: Record<string, { line: number; column: number | null }[] | undefined>;
+  /** Only filled in for the global setup. */
+  files: string[];
   preload: string[];
   globalSetup: string | null;
   globalTeardown: string | null;

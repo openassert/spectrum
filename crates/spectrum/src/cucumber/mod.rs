@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use self::{expression::Parameters, gherkin::{Pickle, PickleStep}, matcher::{Definition, Matcher}, tags::Tags};
 use crate::{
     config::Config,
-    discover,
+    discover::{self, Filter},
     protocol::{TestCase, TestError},
     scheduler::Key,
 };
@@ -122,14 +122,13 @@ pub struct Scenario<'a> {
 }
 
 impl Suite {
-    /// Reads all features. `filters` are parts of paths, and may name lines as in `a.feature:12`.
-    pub fn load(root: &Path, config: &Config, files: &[PathBuf], imports: &[PathBuf], filters: &[String]) -> Result<Self> {
+    /// Reads all features and selects scenarios from them.
+    pub fn load(root: &Path, config: &Config, files: &[PathBuf], imports: &[PathBuf], filters: &[Filter]) -> Result<Self> {
         let cucumber = config.cucumber.as_ref().expect("only called for features");
         let parse = |text: &str| Tags::parse(text).map_err(|problem| anyhow!(problem));
         let (tags, retried) = (parse(&cucumber.tags)?, parse(&cucumber.retry_tag_filter)?);
         let regex = |text: &Option<String>| text.as_deref().map(|text| Regex::new(text).map_err(|error| anyhow!("`{text}` is not a regular expression: {error}"))).transpose();
         let (grep, grep_invert) = (regex(&config.grep)?, regex(&config.grep_invert)?);
-        let lines: Vec<(&str, Vec<u32>)> = filters.iter().map(|filter| lines(filter)).collect();
 
         let features: Vec<Result<Feature, String>> = files
             .par_iter()
@@ -140,8 +139,9 @@ impl Suite {
                 if !cucumber.format.is_empty() {
                     feature.source = text;
                 }
-                let wanted: Vec<&Vec<u32>> = lines.iter().filter(|(part, _)| file.to_string_lossy().contains(part)).map(|(_, lines)| lines).collect();
-                let everywhere = wanted.iter().any(|lines| lines.is_empty()) || wanted.is_empty();
+                let wanted: Vec<&Vec<u32>> = filters.iter().filter(|filter| filter.fits(file)).map(|filter| &filter.numbers).collect();
+                // As in Cucumber, a path with lines wins over the same path without.
+                let everywhere = wanted.iter().all(|lines| lines.is_empty());
                 feature.selected = (0..feature.pickles.len())
                     .filter(|&ordinal| {
                         let pickle = &feature.pickles[ordinal];
@@ -160,8 +160,18 @@ impl Suite {
         if !problems.is_empty() {
             bail!("Some features could not be read\n{}", problems.join("\n"));
         }
+        let mut features: Vec<Feature> = features.into_iter().filter_map(Result::ok).collect();
+        if let Some(shard) = config.shard {
+            let mut position = 0;
+            for feature in &mut features {
+                feature.selected.retain(|_| {
+                    position += 1;
+                    shard.takes(position - 1)
+                });
+            }
+        }
         Ok(Self {
-            features: features.into_iter().filter_map(Result::ok).collect(),
+            features,
             imports: imports.iter().map(|path| path.to_string_lossy().into_owned()).collect(),
             retried,
             steps: HashMap::new(),
@@ -361,33 +371,17 @@ impl Pickle {
     }
 }
 
-/// Splits `a.feature:12:30` into the path and the lines.
-fn lines(filter: &str) -> (&str, Vec<u32>) {
-    let mut path = filter;
-    let mut lines = vec![];
-    while let Some((rest, line)) = path.rsplit_once(':') {
-        let Ok(line) = line.parse() else { break };
-        lines.push(line);
-        path = rest;
-    }
-    (path, lines)
-}
-
-/// Whether a filter from the command line fits a path.
-pub fn is_wanted(path: &Path, filters: &[String]) -> bool {
-    filters.is_empty() || filters.iter().any(|filter| path.to_string_lossy().contains(lines(filter).0))
-}
-
 /// Feature files and modules with step definitions, in the order of their patterns.
-pub fn files(root: &Path, config: &Config, filters: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+pub fn files(root: &Path, config: &Config, filters: &[Filter]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let cucumber = config.cucumber.as_ref().expect("only called for features");
     let mut features = discover::in_order(root, &cucumber.paths)?;
     if features.is_empty() && !config.pass_with_no_tests {
         bail!("No feature files found for {}", cucumber.paths.join(", "));
     }
-    features.retain(|path| is_wanted(path, filters));
+    features.retain(|path| filters.is_empty() || filters.iter().any(|filter| filter.fits(path)));
     if features.is_empty() && !config.pass_with_no_tests {
-        bail!("No feature file fits {}", filters.join(", "));
+        let given: Vec<&str> = filters.iter().map(|filter| filter.source.as_str()).collect();
+        bail!("No feature file fits {}", given.join(", "));
     }
     let patterns = [cucumber.require.as_slice(), &cucumber.import].concat();
     let imports = discover::in_order(root, &patterns)?;

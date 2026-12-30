@@ -21,9 +21,9 @@ export function project(t, files, config = {}) {
   return root;
 }
 
-export async function run(root, args = [], { env = {}, onStart } = {}) {
+export async function run(root, args = [], { env = {}, onStart, detached = false } = {}) {
   const child = spawn(process.execPath, [command, '--root', root, '--json', join(root, 'report.json'), ...args], {
-    env: { ...process.env, CI: '1', NO_COLOR: '1', ...env }
+    env: { ...process.env, CI: '1', NO_COLOR: '1', ...env }, detached
   });
   let output = '';
   child.stdout.on('data', chunk => output += chunk);

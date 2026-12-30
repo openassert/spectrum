@@ -9,6 +9,12 @@ export interface Connection {
   end(): void;
 }
 
+/** For processes that only stop when the parent says so. Terminals and CI servers signal all of them at once. */
+export function ignoreSignals(): void {
+  process.on('SIGINT', () => {});
+  process.on('SIGTERM', () => {});
+}
+
 /** Text that was cut inside of an emoji has half a character at its end, which other JSON parsers reject. */
 const wellFormed = (json: string): string => (
   // An escaped backslash may stand before the letters `ud8`.

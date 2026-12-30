@@ -22,6 +22,7 @@ use oxc::{
     },
     ast_visit::{Visit, VisitMut, walk, walk_mut},
     codegen::{Codegen, CodegenOptions},
+    diagnostics::OxcDiagnostic,
     parser::Parser,
     semantic::SemanticBuilder,
     span::SourceType,
@@ -168,11 +169,12 @@ impl<'c> Compiler<'c> {
                 parsed = module;
             }
         }
-        let fail = |diagnostics: Vec<String>| {
-            anyhow::anyhow!("{}\n{}", relative.display(), diagnostics.join("\n"))
+        let fail = |diagnostics: &[OxcDiagnostic]| {
+            let problems: Vec<String> = diagnostics.iter().map(|problem| explain(relative, &source, problem)).collect();
+            anyhow::anyhow!("{}", problems.join("\n\n"))
         };
         if !parsed.diagnostics.is_empty() {
-            return Err(fail(parsed.diagnostics.iter().map(|d| format!("{:?}", d.clone().with_source_code(source.clone()))).collect()));
+            return Err(fail(&parsed.diagnostics));
         }
         let mut program = parsed.program;
         let common_js = matches!(extension, "cjs" | "cts") || (extension == "js" && !program.source_type.is_module());
@@ -186,7 +188,7 @@ impl<'c> Compiler<'c> {
         let transformed =
             Transformer::new(&allocator, path, &options).build_with_scoping(scoping, &mut program);
         if !transformed.diagnostics.is_empty() {
-            return Err(fail(transformed.diagnostics.iter().map(|d| format!("{:?}", d.clone().with_source_code(source.clone()))).collect()));
+            return Err(fail(&transformed.diagnostics));
         }
 
         // Scan after the transform, which has already dropped type-only imports.
@@ -268,6 +270,26 @@ fn is_package_import(specifier: &str, path: &Path) -> bool {
     let depth = if specifier.starts_with('@') { 2 } else { 1 };
     let name: Vec<&str> = specifier.split('/').take(depth).collect();
     path.to_string_lossy().replace('\\', "/").contains(&format!("node_modules/{}/", name.join("/")))
+}
+
+/// A problem with the place in the source, in the form that failed tests have as well.
+fn explain(path: &Path, source: &str, problem: &OxcDiagnostic) -> String {
+    let mut text = path.display().to_string();
+    let label = problem.labels.iter().find(|label| label.primary()).or(problem.labels.first());
+    let mut excerpt = String::new();
+    if let Some(label) = label {
+        let start = source.floor_char_boundary(label.span().start as usize);
+        let (row, column) = (source[..start].matches('\n').count(), source[..start].chars().rev().take_while(|&each| each != '\n').count());
+        text.push_str(&format!(":{}:{}", row + 1, column + 1));
+        for (index, line) in source.lines().enumerate().skip(row.saturating_sub(1)).take(if row == 0 { 2 } else { 3 }) {
+            excerpt.push_str(&format!("\n{} {:>4} | {line}", if index == row { '>' } else { ' ' }, index + 1));
+            if index == row {
+                excerpt.push_str(&format!("\n       | {}^", " ".repeat(column)));
+            }
+        }
+    }
+    let help = problem.help.as_ref().map(|help| format!("\n{help}")).unwrap_or_default();
+    format!("{text}\n{}{help}{excerpt}", problem.message)
 }
 
 /// Whether the next `package.json` makes its `.js` files modules.

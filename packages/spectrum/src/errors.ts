@@ -57,13 +57,31 @@ function sourceMap(url: string): SourceMap | null {
 
 interface Frame { path: string; line: number; column: number }
 
+/** Lines of compiled modules, for those that were asked about. */
+const compiled = new Map<string, string[]>();
+
+/**
+ * The call of an import is compiled to `(0, module.name)()`, and Node places it at the second bracket instead of the name.
+ * Returns how long that name is in the source.
+ */
+function calleeLength(url: string, line: number, column: number): number {
+  let lines = compiled.get(url);
+  if (!lines) {
+    lines = modules.get(url)?.code.split('\n') ?? [];
+    compiled.set(url, lines);
+  }
+  const callee = /\(0, __vite_ssr_import_(\d+)__\.([\w$]+)\)$/.exec(lines[line - 1]?.slice(0, column - 1) ?? '');
+  return callee ? (originOf(url)?.names[Number(callee[1])]?.[callee[2]] ?? callee[2]).length : 0;
+}
+
 export function originalPosition(url: string, line: number, column: number): Frame | undefined {
   const module = modules.get(url);
-  const entry = sourceMap(url)?.findEntry(line - 1, column - 1);
+  const entry = module && sourceMap(url)?.findEntry(line - 1, column - 1);
   if (!module || !entry || !('originalLine' in entry)) {
     return undefined;
   }
-  return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 };
+  const back = calleeLength(url, line, column);
+  return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 - (back <= entry.originalColumn ? back : 0) };
 }
 
 /** Some libraries turn the addresses in their errors into paths. */

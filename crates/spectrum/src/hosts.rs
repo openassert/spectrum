@@ -126,6 +126,9 @@ impl Hosts {
                 None => process.env_remove(name),
             };
         }
+        // Signals to our group are for this process, which lets tests finish. Libraries in the others may exit at once.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut process, 0);
         let mut child = process
             .arg("--disable-warning=ExperimentalWarning")
             .arg(&self.bootstrap)

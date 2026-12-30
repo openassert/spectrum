@@ -89,6 +89,7 @@ pub struct Reporter {
     live: bool,
     verbose: bool,
     quiet: bool,
+    print_output: bool,
     total: usize,
     finished: usize,
     failed: usize,
@@ -96,13 +97,14 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    pub fn new(verbose: bool, quiet: bool) -> Self {
+    pub fn new(verbose: bool, quiet: bool, print_output: bool) -> Self {
         let plain = std::env::var_os("NO_COLOR").is_some();
         Self {
             color: stdout().is_terminal() && !plain,
             live: stderr().is_terminal() && std::env::var_os("CI").is_none() && !quiet,
             verbose,
             quiet,
+            print_output,
             total: 0,
             finished: 0,
             failed: 0,
@@ -135,6 +137,12 @@ impl Reporter {
     }
 
     pub fn attempt(&mut self, test: &Test, attempt: &Attempt, retrying: bool) {
+        // Below, a failure comes with its output.
+        if self.print_output && (attempt.ok || self.quiet) && !attempt.output.trim().is_empty() {
+            self.clear();
+            println!("{}", self.paint("2", &format!("Output of {}:", test.name)));
+            indent(&attempt.output, 2);
+        }
         if self.quiet {
             return;
         }

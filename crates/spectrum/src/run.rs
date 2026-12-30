@@ -18,7 +18,7 @@ use crate::{
     compile::{Compiler, Module, Origin, PACKAGE},
     config::{Cli, Config},
     cucumber::{self, Suite},
-    discover,
+    discover::{self, Filter},
     global::{Environment, GlobalHooks},
     hosts::{Event, Hosts, Role},
     protocol::{Attempt, Command, Deferred, Message, Status, TestCase, TestError},
@@ -36,6 +36,8 @@ const BURST_PAUSE: Duration = Duration::from_millis(5);
 const MAX_CRASHES: usize = 2;
 const MAX_REPLACEMENTS: usize = 20;
 const EXIT_GRACE: Duration = Duration::from_secs(30);
+/// Signals to stop that arrive within this time belong together.
+const SAME_REQUEST: Duration = Duration::from_secs(1);
 
 /// The process that answers for the project's own rule about what may run at the same time.
 const RULE_HOST: usize = 0;
@@ -102,11 +104,18 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let started = Instant::now();
     let started_at = SystemTime::now();
     let (root, mut config) = Config::load(cli)?;
+    let filters: Vec<Filter> = cli.filters.iter().map(|text| Filter::parse(&root, text)).collect();
     let (files, imports) = if config.cucumber.is_some() {
-        cucumber::files(&root, &config, &cli.filters)?
+        cucumber::files(&root, &config, &filters)?
     } else {
-        (discover::spec_files(&config, &cli.filters)?, vec![])
+        let mut lines = BTreeMap::new();
+        let files = discover::spec_files(&config, &filters, &mut lines)?;
+        config.lines = lines;
+        (files, vec![])
     };
+    if config.global_setup.is_some() {
+        config.files.clone_from(&files);
+    }
     if files.is_empty() && !config.pass_with_no_tests {
         bail!("No spec files found in {}", config.test_dir.display());
     }
@@ -151,7 +160,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let entries = [entries.as_slice(), &global_files, &included, &config.preload, &reporter_files].concat();
     let (graph, suite) = rayon::join(
         || compiler.graph(&entries),
-        || config.cucumber.is_some().then(|| Suite::load(&root, &config, &files, &imports, &cli.filters)).transpose(),
+        || config.cucumber.is_some().then(|| Suite::load(&root, &config, &files, &imports, &filters)).transpose(),
     );
     let suite = suite?;
     if !graph.errors.is_empty() {
@@ -183,8 +192,13 @@ pub fn run(cli: &Cli) -> Result<i32> {
 
     let interrupts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&interrupts);
+    let mut last: Option<Instant> = None;
     ctrlc::set_handler(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
+        // Whoever stops a whole group of processes may well signal this one twice, which is not a second request.
+        if last.is_none_or(|last| last.elapsed() > SAME_REQUEST) {
+            last = Some(Instant::now());
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
     })?;
 
     let start_hosts = |role| -> Result<(Hosts, Receiver<Event>)> {
@@ -194,7 +208,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         Ok((hosts, events))
     };
     let (mut hosts, events) = start_hosts(Role::Tests)?;
-    let mut reporter = Reporter::new(cli.verbose, config.quiet);
+    let mut reporter = Reporter::new(cli.verbose, config.quiet, config.print_output);
     let compile_ms = started.elapsed().as_millis() as u64;
     let mut global = None;
     let mut deferred = BTreeMap::new();
@@ -278,10 +292,14 @@ pub fn run(cli: &Cli) -> Result<i32> {
         for error in &runner.errors {
             runner.reporter.error(error);
         }
+        if let Some(path) = &cli.json {
+            runner.write_json(path)?;
+        }
         if config.global_setup.is_some() && !runner.errors.is_empty() {
             runner.reporter.notice("--list does not run the global setup, so files that need its data cannot load.");
         }
-        return Ok(i32::from(!runner.errors.is_empty()));
+        let nothing = runner.tests.is_empty() && !config.pass_with_no_tests;
+        return Ok(i32::from(nothing || !runner.errors.is_empty()));
     }
 
     // Whatever happens to the tests, what the setup created must be cleaned up.
@@ -461,11 +479,32 @@ impl Runner<'_> {
         for (file, cases) in results {
             self.add_tests(file, cases);
         }
+        if self.only && self.config.forbid_only {
+            // What is left out may be broken, so the others do not even start.
+            bail!("`.only` is not allowed in this run, because it leaves out all other tests");
+        }
         Ok(())
     }
 
     fn add_tests(&mut self, file: usize, cases: Vec<TestCase>) {
+        if self.config.forbid_only {
+            for case in cases.iter().filter(|case| case.only) {
+                self.add_error(TestError::new(format!("{}:{}: `.only` is not allowed: {}", self.names[file], case.line, case.titles.join(" › "))));
+            }
+        }
+        // Tests of a group stay together. Files that are loaded later must not change what a shard gets.
+        let mut groups: HashMap<usize, usize> = HashMap::new();
+        let mut next = file;
         for case in cases.into_iter().filter(|case| !self.only || case.only) {
+            let position = case.group.and_then(|group| groups.get(&group).copied()).unwrap_or(next);
+            next += usize::from(position == next);
+            if let Some(group) = case.group {
+                groups.insert(group, position);
+            }
+            // Scenarios are dealt out before this.
+            if self.suite.is_none() && self.config.shard.is_some_and(|shard| !shard.takes(position)) {
+                continue;
+            }
             let name = format!("{} › {}", self.names[file], case.titles.join(" › "));
             self.index.insert((file, case.ordinal), self.tests.len());
             self.tests.push(Test { file, case, name, attempts: vec![] });
@@ -980,6 +1019,11 @@ impl Runner<'_> {
         }
     }
 
+    fn write_json(&self, path: &Path) -> Result<()> {
+        report::write_json(path, &self.names, &self.tests, &report::totals(&self.tests), &self.stats, &self.errors)
+            .with_context(|| format!("Cannot write {}", path.display()))
+    }
+
     fn finish(mut self, cli: &Cli, status: Option<&str>) -> Result<i32> {
         self.stats.total_ms = self.started.elapsed().as_millis() as u64;
         self.stats.peak_concurrency = self.scheduler.peak;
@@ -991,8 +1035,7 @@ impl Runner<'_> {
         }
         self.reporter.finish(&self.tests, &totals, &self.stats);
         if let Some(path) = &cli.json {
-            report::write_json(path, &self.names, &self.tests, &totals, &self.stats, &self.errors)
-                .with_context(|| format!("Cannot write {}", path.display()))?;
+            self.write_json(path)?;
         }
         if self.interrupted {
             return Ok(130);

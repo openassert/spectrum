@@ -199,7 +199,7 @@ test('problems with steps are explained', async t => {
   const errors = title => find(title).attempts[0].errors.map(({ message }) => message);
   assert.deepEqual(errors('undefined'), ['Given I have 3 "red" cars: (features/a.feature:3)\nThis step has no definition. It could start with:\n\n'
     + `Given('I have {int} {string} cars:', async function (int, string, table) {\n});`]);
-  assert.match(errors('ambiguous')[0], /More than one definition matches this step:\n {2}I open the \{word\} \(features\/steps\.ts:8:11\)\n {2}\/\^I open the door\$\/ \(features\/steps\.ts:9:11\)/);
+  assert.match(errors('ambiguous')[0], /More than one definition matches this step:\n {2}I open the \{word\} \(features\/steps\.ts:8:7\)\n {2}\/\^I open the door\$\/ \(features\/steps\.ts:9:7\)/);
   assert.match(errors('slow')[0], /function timed out, ensure the promise resolves within 50 milliseconds/);
   assert.equal(find('slow').attempts[0].status, 'timedOut');
   assert.match(errors('stray')[0], /Given it throws later .*\n.*from a timer/);
