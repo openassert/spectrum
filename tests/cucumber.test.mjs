@@ -355,3 +355,40 @@ test('a failed BeforeAll hook fails scenarios, and a failed AfterAll hook the ru
   assert.deepEqual([unsaved.code, unsaved.outcome], [1, { 'F › s': 'failed' }], unsaved.output);
   assert.match(broken.output, /The step definitions could not be loaded\n\s+cannot load[^]*features\/more\.ts:1/);
 });
+
+test('files listed under `require` get what packages offer to `require`', async t => {
+  const step = kind => `import { Given, Then } from '@cucumber/cucumber';
+    import assert from 'node:assert';
+    import dual, { build } from 'dual';
+    import * as all from 'dual';
+    import transpiled from 'transpiled';
+    import callable from 'callable';
+    import { onlyModule } from 'only-module';
+    import { version } from 'callable/package.json';
+    Then('packages are right', async () => {
+      assert.deepEqual([build, all.build, (await import('dual')).build], ['${kind}', '${kind}', '${kind}']);
+      assert.equal(dual.build, '${kind}');
+      assert.equal(${kind === 'require' ? 'transpiled' : '(transpiled as any).default'}, 'the default');
+      assert.equal(callable(), 'called');
+      assert.equal(onlyModule, 1);
+      assert.equal(version, '1.0.0');
+    });`;
+  const files = kind => ({
+    'node_modules/dual/package.json': '{ "exports": { "require": "./r.js", "import": "./i.mjs" } }',
+    'node_modules/dual/r.js': `exports.build = 'require';`,
+    'node_modules/dual/i.mjs': `export const build = 'import'; export default { build };`,
+    'node_modules/transpiled/index.js': `Object.defineProperty(exports, '__esModule', { value: true }); exports.default = 'the default';`,
+    'node_modules/callable/index.js': `module.exports = () => 'called';`,
+    'node_modules/callable/package.json': '{ "version": "1.0.0" }',
+    'node_modules/only-module/package.json': '{ "type": "module", "exports": { "import": "./index.js" } }',
+    'node_modules/only-module/index.js': `export const onlyModule = await 1;`,
+    'features/a.feature': 'Feature: F\n  Scenario: s\n    Then packages are right',
+    'steps/a.ts': step(kind)
+  });
+  const [required, imported] = await Promise.all([
+    run(project(t, files('require'), { cucumber: { require: ['steps/*.ts'] } })),
+    run(project(t, { ...files('import'), 'steps/a.ts': step('import').replace("import { version } from 'callable/package.json';", "const version = '1.0.0';") }, { cucumber: { import: ['steps/*.ts'] } }))
+  ]);
+  assert.equal(required.code, 0, required.output);
+  assert.equal(imported.code, 0, imported.output);
+});

@@ -35,7 +35,7 @@ type Command = Load | Run | ListSupport | RunScenario | MayStart | { t: 'exit' }
 const HEARTBEAT = 500;
 
 export function start(manifest: Manifest, modules: Map<string, CompiledModule>): void {
-  configureModules({ modules, runPackage });
+  configureModules({ modules, runPackage, requirePackages: Boolean(manifest.config.cucumber?.require.length) });
   configureErrors({ modules, root: manifest.root, maps: manifest.maps });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);

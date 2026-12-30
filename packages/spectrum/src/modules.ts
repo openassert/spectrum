@@ -1,6 +1,6 @@
 // Loads the modules that the Rust side compiled. V8 compiles each of them once per process, as a
 // function. That function runs once per slot, so slots share the code but none of the state.
-import { createRequire } from 'node:module';
+import { createRequire, isBuiltin } from 'node:module';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
@@ -49,15 +49,20 @@ export const FROM = 'spectrum-from:';
 
 let modules = new Map<string, CompiledModule>();
 let runPackage = <T>(load: () => T): T => load();
+/** Whether packages are found and loaded as by `require`. Some have another build for that. */
+let requirePackages = false;
 const bodies = new Map<string, Body | CommonBody>();
 const owners = new WeakMap<Namespace, Instance>();
 const packages = new Map<string, Namespace>();
 /** What belongs to no slot: shared modules, and everything in processes without slots. */
 const outside: Instances = new Map();
 
-export function configureModules(options: { modules: Map<string, CompiledModule>; runPackage?: typeof runPackage }): void {
+export function configureModules(options: {
+  modules: Map<string, CompiledModule>; runPackage?: typeof runPackage; requirePackages?: boolean;
+}): void {
   modules = options.modules;
   runPackage = options.runPackage ?? runPackage;
+  requirePackages = options.requirePackages ?? false;
 }
 
 /** Imports a file by its path, into a slot or outside of all slots. */
@@ -124,6 +129,9 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
 
   const loadLater = async (specifier: unknown, options?: ImportCallOptions): Promise<Namespace> => {
     const name = String(specifier);
+    if (requirePackages && !module.imports.has(name) && !/^(\.|\/|\w+:)/.test(name)) {
+      return importPackage(name, url);
+    }
     const target = module.imports.get(name) ?? resolve(name, url);
     if (modules.has(target)) {
       return evaluated(instanceOf(target, instances));
@@ -200,15 +208,54 @@ const resolve = (specifier: string, from: string): string => import.meta.resolve
 /** Packages and Node's own modules exist once per process. */
 function importPackage(specifier: string, from: string): Namespace | Promise<Namespace> {
   // Modules of one folder find the same packages.
-  const key = `${specifier}\0${specifier.startsWith('node:') ? '' : from.slice(0, from.lastIndexOf('/'))}`;
-  return packages.get(key) ?? runPackage(() => import(FROM + JSON.stringify([specifier, from]))).then((names: Namespace) => {
+  const key = `${specifier}\0${isBuiltin(specifier) ? '' : from.slice(0, from.lastIndexOf('/'))}`;
+  const known = packages.get(key) ?? (requirePackages ? requirePackage(specifier, from) : undefined);
+  if (known) {
+    packages.set(key, known);
+    return known;
+  }
+  return runPackage(() => import(FROM + JSON.stringify([specifier, from]))).then((names: Namespace) => {
     packages.set(key, names);
     return names;
   });
 }
 
+const required = new WeakMap<object, Namespace>();
+
+/** What an import becomes when it is compiled to `require`. Nothing if the package only works as a module. */
+function requirePackage(specifier: string, from: string): Namespace | undefined {
+  let value: unknown;
+  try {
+    value = runPackage(() => createRequire(from)(specifier.startsWith('file:') ? fileURLToPath(specifier) : specifier));
+  } catch (error) {
+    if (['ERR_REQUIRE_ASYNC_MODULE', 'ERR_REQUIRE_ESM', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes((error as NodeJS.ErrnoException)?.code ?? '')) {
+      return undefined;
+    }
+    throw error;
+  }
+  if (value === null || !['object', 'function'].includes(typeof value)) {
+    return { default: value };
+  }
+  const exports = value as Namespace;
+  let names = required.get(exports);
+  if (!names) {
+    names = Object.create(Object.getPrototypeOf(exports)) as Namespace;
+    for (const name of Object.getOwnPropertyNames(exports)) {
+      Object.defineProperty(names, name, {
+        enumerable: Object.prototype.propertyIsEnumerable.call(exports, name), configurable: true, get: () => exports[name]
+      });
+    }
+    if (!exports.__esModule) {
+      Object.defineProperty(names, 'default', { enumerable: true, value: exports });
+    }
+    required.set(exports, names);
+  }
+  return names;
+}
+
 function checked(exports: Namespace, specifier: string, details?: { importedNames?: string[] }): Namespace {
-  const missing = details?.importedNames?.find(name => !(name in exports));
+  // Compiled to `require`, a missing name is just undefined.
+  const missing = requirePackages ? undefined : details?.importedNames?.find(name => !(name in exports));
   if (missing !== undefined) {
     throw new SyntaxError(`The requested module '${specifier}' does not provide an export named '${missing}'`);
   }

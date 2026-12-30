@@ -91,8 +91,10 @@ impl Default for Backoff {
 pub struct Cucumber {
     /// Patterns for feature files.
     pub paths: Vec<String>,
-    /// Patterns for modules with step definitions and hooks. They are loaded in this order.
+    /// Patterns for files with step definitions and hooks. They are loaded in this order.
     pub import: Vec<String>,
+    /// Like `import`, for projects that run as CommonJS: packages are then found and loaded as by `require`.
+    pub require: Vec<String>,
     /// Only run scenarios that fit this tag expression.
     pub tags: String,
     /// Only retry scenarios that fit this tag expression.
@@ -104,7 +106,8 @@ impl Default for Cucumber {
     fn default() -> Self {
         Self {
             paths: vec!["features/**/*.feature".into()],
-            import: vec!["features/**/*.{ts,mts,js,mjs}".into()],
+            import: vec![],
+            require: vec![],
             tags: String::new(),
             retry_tag_filter: String::new(),
             world_parameters: Value::Object(serde_json::Map::new()),
@@ -256,7 +259,10 @@ impl Config {
             let Some(cucumber) = &mut config.cucumber else { bail!("--tags selects scenarios, but the config has no \"cucumber\" part. Use --grep for tests.") };
             cucumber.tags.clone_from(tags);
         }
-        if config.cucumber.is_some() {
+        if let Some(cucumber) = &mut config.cucumber {
+            if cucumber.import.is_empty() && cucumber.require.is_empty() {
+                cucumber.import.push("features/**/*.{ts,mts,cts,js,mjs,cjs}".into());
+            }
             let own = format!("{}/cucumber", crate::compile::PACKAGE);
             config.alias.entry(crate::cucumber::LIBRARY.into()).or_insert(own);
         }

@@ -2,7 +2,7 @@
 import { SourceMap } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 
 import type { CompiledModule } from './modules.ts';
@@ -59,7 +59,10 @@ export function originalPosition(url: string, line: number, column: number): Fra
   return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 };
 }
 
-const FRAME = /(file:\/\/[^\s()]+?):(\d+):(\d+)/;
+/** Some libraries turn the addresses in their errors into paths. */
+const FRAME = /((?:file:\/\/|\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)/;
+
+const urlOf = (address: string): string => (address.startsWith('file:') ? address : pathToFileURL(address).href);
 
 /** Where compiled code called a function of the runner. */
 export function callerFrame(below: Function): { url: string; line: number; column: number } | undefined {
@@ -69,7 +72,7 @@ export function callerFrame(below: Function): { url: string; line: number; colum
   Error.captureStackTrace(holder, below);
   Error.stackTraceLimit = limit;
   const match = FRAME.exec(holder.stack ?? '');
-  return match ? { url: match[1], line: Number(match[2]), column: Number(match[3]) } : undefined;
+  return match ? { url: urlOf(match[1]), line: Number(match[2]), column: Number(match[3]) } : undefined;
 }
 
 /** The project's own frames, innermost first. */
@@ -77,8 +80,9 @@ export function projectFrames(stack: string): Frame[] {
   const frames: Frame[] = [];
   for (const line of stack.split('\n')) {
     const match = FRAME.exec(line);
-    if (match && !match[1].startsWith(runtime.url)) {
-      const frame = originalPosition(match[1], Number(match[2]), Number(match[3]));
+    const url = match && urlOf(match[1]);
+    if (url && !url.startsWith(runtime.url)) {
+      const frame = originalPosition(url, Number(match[2]), Number(match[3]));
       if (frame) {
         frames.push(frame);
       }
@@ -103,17 +107,28 @@ function excerpt({ path, line, column }: Frame): string {
   }
 }
 
-/** The stack with original positions, without the runner's and Node's own frames. */
+/** A line of a stack, with the position in the original file. */
+function originalLine(line: string): string {
+  const match = FRAME.exec(line);
+  if (!match) {
+    return line;
+  }
+  const url = urlOf(match[1]);
+  const { path, line: row, column } = originalPosition(url, Number(match[2]), Number(match[3]))
+    ?? { path: fileURLToPath(url), line: match[2], column: match[3] };
+  return line.replace(match[0], `${path}:${row}:${column}`);
+}
+
+const isCall = (line: string): boolean => /^\s*at /.test(line);
+
+/** A stack as Node shows it, message included, with original positions. */
+export const readableStack = (stack: string): string => stack.split('\n').map(line => (isCall(line) ? originalLine(line) : line)).join('\n');
+
+/** The calls with original positions, without the runner's and Node's own ones. */
 function originalStack(stack: string): string {
-  return stack.split('\n').filter(line => /^\s*at /.test(line) && !/\(?node:/.test(line) && !line.includes(runtime.url) && !line.includes(runtime.path)).map(line => {
-    const match = FRAME.exec(line);
-    if (!match) {
-      return line;
-    }
-    const frame = originalPosition(match[1], Number(match[2]), Number(match[3]));
-    const { path, line: row, column } = frame ?? { path: fileURLToPath(match[1]), line: match[2], column: match[3] };
-    return line.replace(match[0], `${path}:${row}:${column}`);
-  }).join('\n');
+  return stack.split('\n')
+    .filter(line => isCall(line) && !/\(?node:/.test(line) && !line.includes(runtime.url) && !line.includes(runtime.path))
+    .map(originalLine).join('\n');
 }
 
 export function reportError(thrown: unknown): ReportedError {
@@ -130,7 +145,7 @@ export function reportError(thrown: unknown): ReportedError {
   const frames = projectFrames(raw);
   const base = { name: thrown.name || 'Error', message, stack: originalStack(raw) };
   if (frames.length === 0) {
-    const trace = raw.split('\n').filter(line => line.trimStart().startsWith('at ')).slice(0, 8);
+    const trace = raw.split('\n').filter(isCall).slice(0, 8);
     return { ...base, snippet: '', stack: base.stack || trace.join('\n'), location: null, position: null };
   }
   const [{ path, line, column }] = frames;

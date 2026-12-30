@@ -203,6 +203,10 @@ spectrum features/login.feature:12      # the scenario or example in this line
 spectrum --list                         # also names steps without a definition, or with several
 ```
 
+`paths`, `import`, `require`, `tags`, `retryTagFilter` and `worldParameters` mean the same as in Cucumber's own
+configuration. Use `require` instead of `import` if your project does so today: packages are then loaded as by `require`,
+and some of them have another build for that.
+
 A slot plays the part of one of Cucumber's workers:
 
 - `BeforeAll` and `AfterAll` hooks run once in every slot that runs scenarios. A slot keeps its state between scenarios,

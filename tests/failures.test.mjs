@@ -22,6 +22,16 @@ test('failures point at the TypeScript source', async t => {
   assert.equal(find('fails').line, 5);
 });
 
+test('errors of libraries that show paths instead of addresses are placed as well', async t => {
+  const root = project(t, {
+    'my folder/helper.ts': `interface Unused { a: string }\n\nexport function check(): void {\n  const error = new Error('too big');\n  error.stack = error.stack!.replaceAll('file://', '').replaceAll('%20', ' ');\n  throw error;\n}\n`,
+    'a.spec.ts': `${head}import { check } from './my folder/helper';\ntest('fails', () => {\n  check();\n});\n`
+  });
+  const [error] = (await run(root)).test('fails').attempts[0].errors;
+  assert.match(error.location, /^my folder\/helper\.ts:4:17\n\s+at a\.spec\.ts:6:/);
+  assert.match(error.snippet, />\s+4 \|\s+const error/);
+});
+
 test('a timeout names what was pending, still cleans up, and spares others', async t => {
   const url = await backend(t, (request, response) => {
     if (request.url === '/cleanup') {

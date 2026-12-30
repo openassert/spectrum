@@ -12,7 +12,7 @@ import { runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { common, DataTable, Status, World } from './cucumber.ts';
 import type { AttachOptions, Definition, HookDefinition, Library, Pickle, PickleStep, StepDefinition, StepResult } from './cucumber.ts';
-import { originalPosition, place, reportError } from './errors.ts';
+import { originalPosition, place, readableStack, reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
 import { importFile } from './modules.ts';
 import { RunningTest, TimeoutError } from './runner.ts';
@@ -405,7 +405,7 @@ class ScenarioRun {
     }
     const result: StepResult = { status, duration: duration(performance.now() - startedAt) };
     if (status === Status.FAILED) {
-      result.message = error instanceof Error ? error.stack || error.message : String(error);
+      result.message = error instanceof Error ? readableStack(error.stack || error.message) : String(error);
     }
     const thrown = soft.length === 0 || (error as Error).message !== soft[0].message;
     return { result, error, reported: error === undefined ? [] : [...soft, ...thrown ? [reportError(error)] : []] };

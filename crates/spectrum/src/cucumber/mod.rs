@@ -329,9 +329,10 @@ pub fn files(root: &Path, config: &Config, filters: &[String]) -> Result<(Vec<Pa
     if features.is_empty() {
         bail!("No feature file fits {}", filters.join(", "));
     }
-    let imports = discover::in_order(root, &cucumber.import)?;
+    let patterns = [cucumber.require.as_slice(), &cucumber.import].concat();
+    let imports = discover::in_order(root, &patterns)?;
     if imports.is_empty() {
-        bail!("No step definitions found for {}. Set \"import\" in the \"cucumber\" part of the config.", cucumber.import.join(", "));
+        bail!("No step definitions found for {}. Set \"import\" or \"require\" in the \"cucumber\" part of the config.", patterns.join(", "));
     }
     Ok((features, imports))
 }

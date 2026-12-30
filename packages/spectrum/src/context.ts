@@ -30,7 +30,7 @@ export interface Config {
   preload: string[];
   globalSetup: string | null;
   globalTeardown: string | null;
-  cucumber: { worldParameters: Record<string, unknown> } | null;
+  cucumber: { worldParameters: Record<string, unknown>; require: string[] } | null;
 }
 
 /** The equivalent of one worker process: own module copies, own globals, own worker fixtures. */
