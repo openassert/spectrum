@@ -197,3 +197,105 @@ test('problems with steps are explained', async t => {
   assert.match(listed.output, /features\/a\.feature:3: `Given I have 3 "red" cars:` has no definition/);
   assert.match(listed.output, /features\/a\.feature:6: `When I open the door` matches more than one definition/);
 });
+
+test('scenarios can be selected, retried and stopped', async t => {
+  const root = project(t, {
+    'features/a.feature': `Feature: A
+  @smoke
+  Scenario: one
+    Given it works
+  @smoke @wip
+  Scenario: two
+    Given it works
+  Scenario Outline: many
+    Given it works
+    Examples:
+      | n |
+      | 1 |
+      | 2 |`,
+    'features/b.feature': `Feature: B
+  @flaky
+  Scenario: second try
+    Given it works from attempt 2
+  Scenario: never
+    Given it works from attempt 9
+  Scenario: late
+    Given it works`,
+    'steps/first.ts': `${imports}
+      Before(function () { this.order = []; this.order.push('first'); });
+      Given('it works', () => {});`,
+    'steps/more.ts': `${imports}
+      let attempts = 0;
+      After(({ result, willBeRetried }) => log(\`\${result!.status} \${willBeRetried}\`));
+      Given('it works from attempt {int}', (attempt: number) => { attempts += 1; if (attempts < attempt) throw new Error('attempt ' + attempts); });`
+  }, { concurrency: 1, cucumber: { import: ['steps/more.ts', 'steps/**/*.ts'], tags: 'not @wip', retryTagFilter: '@flaky' } });
+  const names = async (...args) => (await run(root, ['--list', ...args])).output.split('\n').filter(line => line.includes('›')).map(line => line.split(' › ').at(-1));
+  assert.deepEqual(await names('a.feature'), ['one', 'many (example 1)', 'many (example 2)']);
+  assert.deepEqual(await names('--tags', '@smoke and (@wip or @other)'), ['two']);
+  assert.deepEqual(await names('features/a.feature:3', 'b.feature:7'), ['one', 'late']);
+  assert.deepEqual(await names('features/a.feature:3:13'), ['one', 'many (example 2)']);
+  assert.deepEqual(await names('features/a.feature:8'), ['many (example 1)', 'many (example 2)']);
+  assert.deepEqual(await names('--grep', '^features/b.*(try|late)'), ['second try', 'late']);
+  assert.match((await run(root, ['--tags', '@a and'])).output, /Tag expression `@a and` is not valid: a tag is missing at the end/);
+  assert.match((await run(root, ['nothing.feature'])).output, /No feature file fits nothing\.feature/);
+
+  const { code, outcome, output, report } = await run(root, ['b.feature', '--retries', '1', '--fail-fast']);
+  assert.equal(code, 1);
+  assert.deepEqual(outcome, { 'B › second try': 'flaky', 'B › never': 'failed', 'B › late': 'didNotRun' }, output);
+  assert.equal(report.tests.find(({ titles }) => titles[1] === 'never').attempts.length, 1, 'only some are retried');
+  assert.deepEqual(logOf(root), ['FAILED true', 'PASSED false', 'FAILED false']);
+});
+
+test('a rule of the project decides what runs at the same time', async t => {
+  const steps = rule => `${imports}
+      import { parallelCanAssignHelpers, setParallelCanAssign } from '@cucumber/cucumber';
+      ${rule}
+      Given('it runs', async () => { log('+' + world.name); await sleep(30); log('-' + world.name); });
+      Before(({ pickle }) => { world.name = pickle.name; });`;
+  const feature = `Feature: F\n${Array.from({ length: 12 }, (_, index) => `${index % 2 ? '  @account\n' : ''}  Scenario: ${index % 2 ? 'account' : 'free'}\n    Given it runs`).join('\n')}`;
+  const run12 = async rule => {
+    const root = project(t, { 'features/a.feature': feature, 'features/steps.ts': steps(rule) }, { concurrency: 6, processes: 2, ...cucumber });
+    const result = await run(root);
+    let accounts = 0;
+    const most = Math.max(...logOf(root).filter(line => line.endsWith('account')).map(line => (accounts += line[0] === '+' ? 1 : -1)));
+    return { ...result, most };
+  };
+  const [free, helper, stuck, broken] = await Promise.all([
+    run12(''),
+    run12(`setParallelCanAssign(parallelCanAssignHelpers.atMostOnePicklePerTag(['@account']));`),
+    run12('setParallelCanAssign(() => false);'),
+    run12(`setParallelCanAssign(() => { throw new Error('no idea'); });`)
+  ]);
+  assert.ok(free.most > 1);
+  assert.deepEqual([helper.code, helper.report.totals.passed, helper.most], [0, 12, 1], helper.output);
+  assert.ok(helper.report.stats.peakConcurrency > 1);
+  assert.deepEqual([stuck.code, stuck.report.totals.passed, stuck.report.stats.peakConcurrency], [0, 12, 1], stuck.output);
+  assert.equal(stuck.output.match(/setParallelCanAssign allowed no scenario while none was running/g).length, 1);
+  assert.equal(broken.code, 2);
+  assert.match(broken.output, /no idea[^]*The rule from setParallelCanAssign failed/);
+});
+
+test('projects with CommonJS modules work, and packages can bring hooks', async t => {
+  const root = project(t, {
+    'node_modules/plugin/index.js': `
+      const { Before, BeforeAll, Given, world } = require('@cucumber/cucumber');
+      BeforeAll(() => { global.pluginReady = true; });
+      Before(() => { world.plugged = global.pluginReady; });
+      Given('a step from a package', function () { if (!this.plugged) throw new Error('no hook'); });`,
+    'features/a.feature': `Feature: F\n${Array.from({ length: 20 }, (_, index) => `  Scenario: s${index}\n    Given I am ${index}\n    Then I am still ${index}\n    And a step from a package`).join('\n')}`,
+    'lib/data.json': '{ "limit": 20 }',
+    'lib/state.js': `const data = require('./data.json'); exports.seen = []; exports.limit = data.limit; exports.dir = __dirname;`,
+    'features/steps/steps.js': `
+      require('plugin');
+      const assert = require('node:assert');
+      const { Given, Then, setWorldConstructor, World } = require('@cucumber/cucumber');
+      const state = require('../../lib/state');
+      class Own extends World { constructor(options) { super(options); this.seen = state.seen = []; } }
+      setWorldConstructor(Own);
+      Given('I am {int}', async function (own) { state.seen.push(own); await new Promise(resolve => setTimeout(resolve, Math.random() * 20)); });
+      Then('I am still {int}', function (own) { assert.deepEqual([this.seen, state.seen, state.limit], [[own], [own], 20]); assert.match(state.dir, /lib$/); });`
+  }, { concurrency: 10, ...cucumber });
+  const { code, output, report } = await run(root);
+  assert.equal(code, 0, output);
+  assert.equal(report.totals.passed, 20);
+});

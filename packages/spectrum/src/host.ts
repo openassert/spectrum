@@ -7,7 +7,8 @@ import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
 import { currentScope, isolateEnvironment, isolateGlobals, runInScope, runPackage, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
-import { Library } from './cucumber.ts';
+import { common, Library } from './cucumber.ts';
+import type { Pickle } from './cucumber.ts';
 import { configureErrors, reportError } from './errors.ts';
 import { configureExpect } from './expect.ts';
 import { FixtureStore } from './fixtures.ts';
@@ -26,7 +27,10 @@ interface Load { t: 'load'; run: number | null; file: number; path: string; slot
 interface Run { t: 'run'; run: number; path: string; slot: number; tests: number[]; retry: number; serial: boolean }
 interface ListSupport { t: 'support'; files: string[] }
 interface RunScenario { t: 'scenario'; run: number; ordinal: number; slot: number; retry: number; scenario: Scenario }
-type Command = Load | Run | ListSupport | RunScenario | { t: 'exit' };
+type Key = [file: number, ordinal: number];
+interface Candidate { key: Key; /** Only the first time. */ pickle: Pickle | null }
+interface MayStart { t: 'mayStart'; candidates: Candidate[]; running: Candidate[]; room: number }
+type Command = Load | Run | ListSupport | RunScenario | MayStart | { t: 'exit' };
 
 const HEARTBEAT = 500;
 
@@ -68,6 +72,10 @@ class Host {
   private readonly slots: Slot[];
   private connection!: Connection;
   private preloaded?: Promise<void>;
+  /** Has loaded all step definitions. Never runs a scenario, but decides which may start. */
+  private coordinator?: Slot;
+  private listed?: Promise<void>;
+  private readonly pickles = new Map<string, Pickle>();
 
   constructor(manifest: Manifest) {
     this.manifest = manifest;
@@ -141,7 +149,11 @@ class Host {
     } else if (command.t === 'run') {
       await this.run(command);
     } else if (command.t === 'support') {
-      await this.listSupport(command);
+      this.listed = this.listSupport(command);
+      await this.listed;
+    } else if (command.t === 'mayStart') {
+      await this.listed;
+      this.decide(command);
     } else if (command.t === 'scenario') {
       await this.runScenario(command);
     } else {
@@ -222,9 +234,43 @@ class Host {
       const { describeSupport } = await import('./scenario-runner.ts');
       // On a slot of its own, since scenarios only load the files they need.
       const { index } = this.slots[0];
-      this.send({ t: 'support', support: await describeSupport({ index, ...freshState(index, this.config) }, files) });
+      const coordinator = { index, ...freshState(index, this.config) };
+      const support = await describeSupport(coordinator, files);
+      this.coordinator = support.ruled ? coordinator : undefined;
+      this.send({ t: 'support', support });
     } catch (error) {
       this.send({ t: 'support', error: reportError(error) });
+    }
+  }
+
+  private decide({ candidates, running, room }: MayStart): void {
+    for (const { key, pickle } of [...candidates, ...running]) {
+      if (pickle) {
+        this.pickles.set(String(key), pickle);
+      }
+    }
+    const started = running.map(({ key }) => this.pickles.get(String(key))!);
+    const [allowed, refused]: [Key[], Key[]] = [[], []];
+    try {
+      const { library } = this.coordinator!;
+      const rule = (library.parallelRule ?? common.parallelRule)!;
+      runInScope(new Scope(this.coordinator!, 'setParallelCanAssign'), () => {
+        for (const { key } of candidates) {
+          if (allowed.length === room) {
+            break;
+          }
+          const pickle = this.pickles.get(String(key))!;
+          if (rule(pickle, started)) {
+            allowed.push(key);
+            started.push(pickle);
+          } else {
+            refused.push(key);
+          }
+        }
+      });
+      this.send({ t: 'decided', allowed, refused });
+    } catch (error) {
+      this.send({ t: 'decided', error: reportError(error) });
     }
   }
 

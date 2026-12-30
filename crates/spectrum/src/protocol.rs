@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cucumber::{Scenario, Support};
+use crate::{
+    cucumber::{Candidate, Scenario, Support},
+    scheduler::Key,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -18,6 +21,8 @@ pub enum Command<'a> {
     Support { files: &'a [String] },
     /// Run a scenario on one slot.
     Scenario { run: u64, ordinal: usize, slot: usize, retry: u32, scenario: Scenario<'a> },
+    /// Ask the project's own rule which scenarios may start beside those that are running.
+    MayStart { candidates: Vec<Candidate<'a>>, running: Vec<Candidate<'a>>, room: usize },
     /// Tear down slots and exit.
     Exit,
     /// Run the project's global setup.
@@ -121,6 +126,14 @@ pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
     Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
     Support { support: Option<Support>, error: Option<TestError> },
+    /// Which candidates may start, and which not. Others were not needed.
+    Decided {
+        #[serde(default)]
+        allowed: Vec<Key>,
+        #[serde(default)]
+        refused: Vec<Key>,
+        error: Option<TestError>,
+    },
     /// Only sent when there are reporters.
     Started { run: u64, ordinal: usize, worker: usize, started_at: f64 },
     Result { run: u64, ordinal: usize, attempt: Attempt },

@@ -68,6 +68,27 @@ struct Limit {
     active: usize,
 }
 
+/// File and position of a test.
+pub type Key = (usize, usize);
+
+/// Answers of a rule that the project wrote itself. Without an answer a unit does not start.
+#[derive(Debug, Default)]
+struct Rule {
+    allowed: HashSet<Key>,
+    /// Asked again once something has changed.
+    refused: HashSet<Key>,
+    refused_at: Option<Instant>,
+}
+
+/// The rule may look at more than the running tests, so refused ones are asked again after a while.
+const ASK_AGAIN: Duration = Duration::from_millis(500);
+
+impl Unit {
+    fn key(&self) -> Key {
+        (self.file, self.tests.first().copied().unwrap_or_default())
+    }
+}
+
 #[derive(Debug)]
 pub struct Scheduler {
     queue: VecDeque<Unit>,
@@ -83,6 +104,7 @@ pub struct Scheduler {
     pushbacks: VecDeque<Instant>,
     last_cut: Option<Instant>,
     last_recovery: Option<Instant>,
+    rule: Option<Rule>,
     pub peak: usize,
     pub cuts: usize,
     pub lowest: usize,
@@ -103,6 +125,7 @@ impl Scheduler {
             pushbacks: VecDeque::new(),
             last_cut: None,
             last_recovery: None,
+            rule: None,
             peak: 0,
             cuts: 0,
             lowest: concurrency,
@@ -135,13 +158,13 @@ impl Scheduler {
     }
 
     pub fn next(&mut self) -> Option<Assignment> {
-        let shared_full = self.active >= self.target as usize;
         let position = self.queue.iter().position(|unit| {
-            (unit.lane != Lane::Shared || !shared_full)
-                && unit.limits.iter().all(|&limit| self.limits[limit].active < self.limits[limit].max)
-                && self.place(unit).is_some()
+            self.rule.as_ref().is_none_or(|rule| rule.allowed.contains(&unit.key())) && self.fits(unit)
         })?;
         let unit = self.queue.remove(position)?;
+        if let Some(rule) = &mut self.rule {
+            rule.allowed.remove(&unit.key());
+        }
         let (host, slot) = self.place(&unit)?;
 
         let state = &mut self.hosts[host].slots[slot];
@@ -161,6 +184,57 @@ impl Scheduler {
             Assignment { run: assignment.run, host, slot, unit: assignment.unit.clone() },
         );
         Some(assignment)
+    }
+
+    /// Whether a unit could start now.
+    fn fits(&self, unit: &Unit) -> bool {
+        (unit.lane != Lane::Shared || self.active < self.target as usize)
+            && unit.limits.iter().all(|&limit| self.limits[limit].active < self.limits[limit].max)
+            && self.place(unit).is_some()
+    }
+
+    /// From now on, `decide` has to allow every unit before it starts.
+    pub fn use_rule(&mut self) {
+        self.rule = Some(Rule::default());
+    }
+
+    /// Units that could start if the rule allows it, and how many of them there is room for.
+    pub fn undecided(&mut self, most: usize, now: Instant) -> (Vec<Key>, usize) {
+        let Some(rule) = &mut self.rule else { return (vec![], 0) };
+        if rule.refused_at.is_some_and(|at| now.duration_since(at) >= ASK_AGAIN) {
+            rule.refused.clear();
+            rule.refused_at = None;
+        }
+        let rule = self.rule.as_ref().expect("just used");
+        let room = (self.target as usize).saturating_sub(self.active + rule.allowed.len());
+        if room == 0 {
+            return (vec![], 0);
+        }
+        let open = self.queue.iter().filter(|unit| {
+            let key = unit.key();
+            !rule.allowed.contains(&key) && !rule.refused.contains(&key) && self.fits(unit)
+        });
+        (open.map(Unit::key).take(most).collect(), room)
+    }
+
+    /// Returns whether a unit had to be started against the rule, because nothing else could ever run.
+    pub fn decide(&mut self, allowed: &[Key], refused: &[Key], now: Instant) -> bool {
+        let idle = self.running.is_empty();
+        let Some(rule) = &mut self.rule else { return false };
+        rule.allowed.extend(allowed);
+        rule.refused.extend(refused);
+        rule.refused_at.get_or_insert(now);
+        let stuck = idle && rule.allowed.is_empty() && self.queue.iter().all(|unit| rule.refused.contains(&unit.key()));
+        if let Some(first) = self.queue.front().filter(|_| stuck) {
+            rule.allowed.insert(first.key());
+        }
+        stuck && !self.queue.is_empty()
+    }
+
+    /// Everything that runs or is about to.
+    pub fn started(&self) -> Vec<Key> {
+        let allowed = self.rule.iter().flat_map(|rule| rule.allowed.iter().copied());
+        self.running.values().map(|assignment| assignment.unit.key()).chain(allowed).collect()
     }
 
     /// The least busy process, and in it a slot that already loaded the file if there is one.
@@ -190,6 +264,9 @@ impl Scheduler {
 
     pub fn finish(&mut self, run: u64) -> Option<Unit> {
         let Assignment { host, slot, unit, .. } = self.running.remove(&run)?;
+        if let Some(rule) = &mut self.rule {
+            rule.refused.clear();
+        }
         self.hosts[host].slots[slot].busy = false;
         for &limit in &unit.limits {
             self.limits[limit].active -= 1;
@@ -337,6 +414,28 @@ mod tests {
         assert_eq!(started.iter().map(|a| a.unit.file).collect::<Vec<_>>(), [0, 2, 3]);
         s.finish(started[0].run);
         assert_eq!(drain(&mut s)[0].unit.file, 1);
+    }
+
+    #[test]
+    fn a_rule_decides_what_starts() {
+        let mut s = scheduler(3, 1, &[]);
+        let now = Instant::now();
+        s.use_rule();
+        s.enqueue((0..5).map(|file| unit(file, None)).collect());
+        assert!(s.next().is_none(), "nothing was allowed yet");
+        assert_eq!(s.undecided(4, now), (vec![(0, 0), (1, 0), (2, 0), (3, 0)], 3));
+        assert!(!s.decide(&[(0, 0), (2, 0)], &[(1, 0)], now));
+        let started = drain(&mut s);
+        assert_eq!(started.iter().map(|a| a.unit.file).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(s.undecided(4, now), (vec![(3, 0), (4, 0)], 1), "a refused one waits");
+        s.finish(started[0].run);
+        assert_eq!(s.undecided(4, now), (vec![(1, 0), (3, 0), (4, 0)], 2), "until another one ends");
+        s.decide(&[], &[(1, 0), (3, 0), (4, 0)], now);
+        assert_eq!(s.undecided(4, now).0, []);
+        assert_eq!(s.undecided(4, now + ASK_AGAIN).0.len(), 3, "or some time has passed");
+        s.finish(started[1].run);
+        assert!(s.decide(&[], &[(1, 0), (3, 0), (4, 0)], now), "nothing would ever run");
+        assert_eq!(s.next().unwrap().unit.file, 1);
     }
 
     #[test]

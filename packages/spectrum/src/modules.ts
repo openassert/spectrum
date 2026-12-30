@@ -1,12 +1,14 @@
 // Loads the modules that the Rust side compiled. V8 compiles each of them once per process, as a
 // function. That function runs once per slot, so slots share the code but none of the state.
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
 
 export interface CompiledModule {
+  kind: 'module' | 'commonJs' | 'json';
   path: string;
-  /** A function body, in the form that Vite's module runner uses as well. */
+  /** A function body, for modules in the form that Vite's module runner uses as well. JSON as it is. */
   code: string;
   map: string;
   /** Import specifier to URL. Anything missing here is left to Node. */
@@ -16,10 +18,13 @@ export interface CompiledModule {
 
 type Namespace = Record<string, unknown>;
 type Import = (specifier: string, details?: { importedNames?: string[] }) => Namespace | Promise<Namespace>;
+type Require = ((specifier: string) => unknown) & { resolve: (specifier: string) => string };
 type Body = (
   exports: Namespace, meta: object, load: Import, loadLater: (specifier: unknown, options?: ImportCallOptions) => Promise<Namespace>,
-  exportAll: (source: Namespace) => void
+  exportAll: (source: Namespace) => void, require: Require, filename: string, dirname: string
 ) => Promise<void>;
+type CommonBody = (exports: unknown, require: Require, module: CommonModule, filename: string, dirname: string) => void;
+interface CommonModule { exports: unknown; id: string; filename: string; loaded: boolean }
 
 /** One evaluated copy of a module. */
 interface Instance {
@@ -28,6 +33,8 @@ interface Instance {
   done: boolean;
   /** The import that keeps it from continuing. */
   waitingFor?: Instance;
+  /** What `require` returns, for files that are no modules. */
+  common?: { exports: unknown };
   /** Modules with an `export *` from this one, as long as it may still get more names. */
   followers: Instance[];
 }
@@ -35,13 +42,15 @@ interface Instance {
 export type Instances = Map<string, Instance>;
 
 const PARAMETERS = '__vite_ssr_exports__, __vite_ssr_import_meta__, __vite_ssr_import__, __vite_ssr_dynamic_import__, __vite_ssr_exportAll__';
-const HEAD = `(async function (${PARAMETERS}) {"use strict";`;
+// Modules that are written for a compiler to CommonJS expect the last three. Others may define them again, in the inner block.
+const HEAD = `(async function (${PARAMETERS}, require, __filename, __dirname) {"use strict";{`;
+const COMMON_HEAD = '(function (exports, require, module, __filename, __dirname) {';
 /** Tells the resolve hook in `bootstrap.js` which module an import comes from. */
 export const FROM = 'spectrum-from:';
 
 let modules = new Map<string, CompiledModule>();
 let runPackage = <T>(load: () => T): T => load();
-const bodies = new Map<string, Body>();
+const bodies = new Map<string, Body | CommonBody>();
 const owners = new WeakMap<Namespace, Instance>();
 const packages = new Map<string, Namespace>();
 /** What belongs to no slot: shared modules, and everything in processes without slots. */
@@ -60,13 +69,13 @@ export async function importFile(path: string, instances: Instances = outside): 
 
 const evaluated = ({ exports, finished }: Instance): Promise<Namespace> => finished.then(() => exports);
 
-function bodyOf(url: string, { code }: CompiledModule): Body {
+function bodyOf<B extends Body | CommonBody>(url: string, code: string, head: string, tail: string): B {
   let body = bodies.get(url);
   if (!body) {
-    body = new Script(`${HEAD}${code}\n})`, { filename: url, columnOffset: -HEAD.length }).runInThisContext() as Body;
+    body = new Script(`${head}${code}\n${tail}`, { filename: url, columnOffset: -head.length }).runInThisContext() as B;
     bodies.set(url, body);
   }
-  return body;
+  return body as B;
 }
 
 function instanceOf(url: string, importing: Instances, importer?: Instance): Instance {
@@ -76,7 +85,10 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
   if (known) {
     return known;
   }
-  const body = bodyOf(url, module);
+  if (module.kind !== 'module') {
+    return commonInstance(url, module, instances);
+  }
+  const body = bodyOf<Body>(url, module.code, HEAD, '}})');
   const exports: Namespace = Object.create(null, { [Symbol.toStringTag]: { value: 'Module' } });
   const { promise: finished, resolve: finish, reject: fail } = Promise.withResolvers<void>();
   const instance: Instance = { exports, finished, done: false, followers: [] };
@@ -131,12 +143,57 @@ function instanceOf(url: string, importing: Instances, importer?: Instance): Ins
   };
   // Whoever imports the module reports the error.
   finished.catch(() => {});
-  body(exports, meta, load, loadLater, source => exportAll(instance, source)).then(() => {
+  body(exports, meta, load, loadLater, source => exportAll(instance, source), requireFrom(url, module, instances), path, meta.dirname).then(() => {
     instance.done = true;
     instance.followers.splice(0).forEach(follower => exportAll(follower, exports));
     finish();
   }, fail);
   return instance;
+}
+
+/** JSON and CommonJS, which are complete as soon as they ran. */
+function commonInstance(url: string, { kind, code, imports, path }: CompiledModule, instances: Instances): Instance {
+  const common: CommonModule = { exports: {}, id: path, filename: path, loaded: false };
+  const exports: Namespace = Object.create(null, { [Symbol.toStringTag]: { value: 'Module' } });
+  const instance: Instance = { exports, finished: Promise.resolve(), done: false, followers: [], common };
+  instances.set(url, instance);
+  if (kind === 'json') {
+    common.exports = JSON.parse(code);
+  } else {
+    const body = bodyOf<CommonBody>(url, code, COMMON_HEAD, '})');
+    try {
+      body.call(common.exports, common.exports, requireFrom(url, { imports }, instances), common, path, dirname(path));
+    } catch (error) {
+      // As in Node, the next import tries again.
+      instances.delete(url);
+      throw error;
+    }
+  }
+  common.loaded = true;
+  instance.done = true;
+  const value = common.exports;
+  for (const name of kind === 'commonJs' && value !== null && ['object', 'function'].includes(typeof value) ? Object.keys(value as object) : []) {
+    Object.defineProperty(exports, name, { enumerable: true, get: () => (value as Namespace)[name] });
+  }
+  Object.defineProperty(exports, 'default', { enumerable: true, value });
+  return instance;
+}
+
+function requireFrom(url: string, { imports }: Pick<CompiledModule, 'imports'>, instances: Instances): Require {
+  let native: NodeJS.Require | undefined;
+  const nodes = () => (native ??= createRequire(url));
+  const require = (specifier: string) => {
+    const target = imports.get(specifier);
+    if (target === undefined || !modules.has(target)) {
+      return runPackage(() => nodes()(target === undefined ? specifier : fileURLToPath(target)));
+    }
+    const { common, done, exports } = instanceOf(target, instances);
+    if (!common && !done) {
+      throw new Error(`require('${specifier}') leads to a module with \`import\` or \`export\`, which cannot be loaded at once. Use \`import\` for it.`);
+    }
+    return common ? common.exports : exports;
+  };
+  return Object.assign(require, { resolve: (specifier: string) => nodes().resolve(specifier) });
 }
 
 const resolve = (specifier: string, from: string): string => import.meta.resolve(FROM + JSON.stringify([specifier, from]));

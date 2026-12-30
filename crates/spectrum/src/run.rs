@@ -24,7 +24,7 @@ use crate::{
     protocol::{Attempt, Command, Deferred, Message, Status, TestCase, TestError},
     report::{self, History, Reporter, Stats, Test},
     reporters::Reporters,
-    scheduler::{Lane, Scheduler, Unit},
+    scheduler::{Key, Lane, Scheduler, Unit},
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -32,6 +32,11 @@ const TICK: Duration = Duration::from_millis(100);
 const MAX_CRASHES: usize = 2;
 const MAX_REPLACEMENTS: usize = 20;
 const EXIT_GRACE: Duration = Duration::from_secs(30);
+
+/// The process that answers for the project's own rule about what may run at the same time.
+const RULE_HOST: usize = 0;
+/// How many scenarios it is asked about at once.
+const CANDIDATES: usize = 64;
 
 /// Everything a Node process needs, written once per run.
 #[derive(Serialize)]
@@ -71,9 +76,20 @@ struct Runner<'a> {
     /// Only for Cucumber features.
     suite: Option<Suite>,
     root: PathBuf,
+    /// Set when a rule of the project decides what may start.
+    rule: Option<Rule>,
     /// A test failed for good, and that is enough.
     stopped: bool,
     started: Instant,
+}
+
+#[derive(Default)]
+struct Rule {
+    /// It has not answered yet.
+    asked: bool,
+    /// Scenarios it knows already.
+    known: HashSet<Key>,
+    warned: bool,
 }
 
 pub fn run(cli: &Cli) -> Result<i32> {
@@ -215,6 +231,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         loading: 0,
         suite,
         root: root.clone(),
+        rule: None,
         stopped: false,
         started,
     };
@@ -333,6 +350,10 @@ impl Runner<'_> {
                 bail!("A Node process stopped responding while loading step definitions\n{}", self.hosts.output(host));
             }
         };
+        if support.ruled {
+            self.rule = Some(Rule::default());
+            self.scheduler.use_rule();
+        }
         let suite = self.suite.as_mut().expect("only called for features");
         suite.connect(&self.root, support)?;
         let immediate = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file));
@@ -427,6 +448,7 @@ impl Runner<'_> {
             self.interrupt();
             self.release_deferred(history)?;
             self.announce_tests();
+            self.ask_rule();
             while let Some(next) = self.scheduler.next() {
                 if self.stats.first_test_ms == 0 {
                     self.stats.first_test_ms = self.started.elapsed().as_millis() as u64;
@@ -464,6 +486,18 @@ impl Runner<'_> {
             self.reporter.progress(self.scheduler.running());
         }
         Ok(())
+    }
+
+    fn ask_rule(&mut self) {
+        let (Some(rule), Some(suite)) = (self.rule.as_mut().filter(|rule| !rule.asked), &self.suite) else { return };
+        let (open, room) = self.scheduler.undecided(CANDIDATES, Instant::now());
+        if open.is_empty() || !self.hosts.is_connected(RULE_HOST) {
+            return;
+        }
+        let mut describe = |keys: Vec<Key>| keys.into_iter().map(|key| suite.candidate(key, !rule.known.insert(key))).collect();
+        let (candidates, running) = (describe(open), describe(self.scheduler.started()));
+        self.hosts.send(RULE_HOST, &Command::MayStart { candidates, running, room });
+        rule.asked = true;
     }
 
     /// Loads files whose data has arrived. Loading is work for a free slot, like a test.
@@ -611,6 +645,11 @@ impl Runner<'_> {
             Event::Connected { host, epoch, stream } if self.hosts.is_current(host, epoch) => {
                 self.hosts.connected(host, stream);
                 self.scheduler.host_ready(host);
+                if let (RULE_HOST, Some(rule), Some(suite)) = (host, &mut self.rule, &self.suite) {
+                    // A new process knows neither the rule nor the scenarios.
+                    *rule = Rule::default();
+                    self.hosts.send(host, &Command::Support { files: suite.imports() });
+                }
             }
             Event::Gone { host, epoch } if self.hosts.is_current(host, epoch) => {
                 let status = self.hosts.reap(host);
@@ -618,7 +657,17 @@ impl Runner<'_> {
             }
             Event::Message { host, epoch, message } if self.hosts.is_current(host, epoch) => {
                 self.hosts.seen(host);
-                if let Message::Loaded { run: Some(run), file, tests, error } = message {
+                if let Message::Decided { allowed, refused, error } = message {
+                    if let Some(error) = error {
+                        self.add_error(error);
+                        bail!("The rule from setParallelCanAssign failed");
+                    }
+                    let Some(rule) = &mut self.rule else { return Ok(()) };
+                    rule.asked = false;
+                    if self.scheduler.decide(&allowed, &refused, Instant::now()) && !std::mem::replace(&mut rule.warned, true) {
+                        self.reporter.notice("The rule from setParallelCanAssign allowed no scenario while none was running. One was started anyway.");
+                    }
+                } else if let Message::Loaded { run: Some(run), file, tests, error } = message {
                     self.scheduler.finish(run);
                     self.loading = self.loading.saturating_sub(1);
                     if let Some(error) = error {
@@ -666,7 +715,7 @@ impl Runner<'_> {
                 self.add_error(error);
             }
             Message::Bye { stats } => self.stats.add_host(&stats),
-            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Ping => {}
+            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Decided { .. } | Message::Ping => {}
             Message::Finished { .. } | Message::Ready { .. } => {}
         }
     }

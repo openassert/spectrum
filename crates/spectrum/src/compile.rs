@@ -13,7 +13,7 @@ use globset::GlobSet;
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        AssignmentExpression, AssignmentTarget, ExportAllDeclaration, ExportFromDeclaration, Expression,
+        Argument, AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
         ImportDeclaration, ImportExpression, SimpleAssignmentTarget, StringLiteral, UpdateExpression,
     },
     ast_visit::{Visit, walk},
@@ -31,9 +31,20 @@ use serde::Serialize;
 /// What spec files import.
 pub const PACKAGE: &str = "@openassert/spectrum";
 
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    #[default]
+    Module,
+    /// Uses `require` and `module.exports`.
+    CommonJs,
+    Json,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Module {
-    /// The body of a function, which receives everything that connects the module to others.
+    pub kind: Kind,
+    /// The body of a function, which receives everything that connects the module to others. JSON as it is.
     pub code: String,
     pub map: String,
     /// Import specifier to absolute path. Anything missing here is left to Node.
@@ -58,7 +69,7 @@ pub struct Compiler<'c> {
 
 enum Compiled {
     Module(Module, BTreeSet<String>),
-    /// CommonJS and other files Node should load itself.
+    /// Packages and other files that Node should load itself.
     External,
 }
 
@@ -124,15 +135,12 @@ impl<'c> Compiler<'c> {
 
         let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default();
         if extension == "json" {
-            let value: serde_json::Value = serde_json::from_str(&source)
+            serde_json::from_str::<serde::de::IgnoredAny>(&source)
                 .map_err(|error| anyhow::anyhow!("Invalid JSON in {}: {error}", path.display()))?;
-            let code = format!("__vite_ssr_exports__.default = {value};");
-            return Ok(Compiled::Module(Module { code, shared, ..Module::default() }, BTreeSet::new()));
+            let module = Module { kind: Kind::Json, code: source, shared, ..Module::default() };
+            return Ok(Compiled::Module(module, BTreeSet::new()));
         }
         let Ok(source_type) = SourceType::from_path(path) else { return Ok(Compiled::External) };
-        if extension == "cjs" || extension == "cts" {
-            return Ok(Compiled::External);
-        }
 
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &source, source_type).parse();
@@ -143,9 +151,7 @@ impl<'c> Compiler<'c> {
             return Err(fail(parsed.diagnostics.iter().map(|d| format!("{:?}", d.clone().with_source_code(source.clone()))).collect()));
         }
         let has_module_syntax = parsed.module_record.as_ref().is_some_and(|record| record.has_module_syntax);
-        if extension == "js" && !has_module_syntax {
-            return Ok(Compiled::External);
-        }
+        let common_js = matches!(extension, "cjs" | "cts") || (extension == "js" && !has_module_syntax);
 
         let mut program = parsed.program;
         let scoping = SemanticBuilder::new()
@@ -170,7 +176,9 @@ impl<'c> Compiler<'c> {
             .filter_map(|specifier| Some((specifier.clone(), self.resolve(path, &specifier)?)))
             .collect();
 
-        ModuleRunnerTransform::new().transform(&allocator, &mut program, transformed.scoping);
+        if !common_js {
+            ModuleRunnerTransform::new().transform(&allocator, &mut program, transformed.scoping);
+        }
         let printed = Codegen::new()
             .with_options(CodegenOptions {
                 source_map_path: Some(path.to_path_buf()),
@@ -178,7 +186,8 @@ impl<'c> Compiler<'c> {
             })
             .build(&program);
         let map = printed.map.map(|map| map.to_json_string()).unwrap_or_default();
-        let module = Module { code: printed.code, map, imports, shared };
+        let kind = if common_js { Kind::CommonJs } else { Kind::Module };
+        let module = Module { kind, code: printed.code, map, imports, shared };
         Ok(Compiled::Module(module, scan.globals))
     }
 
@@ -276,6 +285,15 @@ impl<'a> Visit<'a> for Scan {
             self.import(literal);
         }
         walk::walk_import_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let (Expression::Identifier(callee), Some(Argument::StringLiteral(source))) = (&it.callee, it.arguments.first())
+            && callee.name == "require"
+        {
+            self.import(source);
+        }
+        walk::walk_call_expression(self, it);
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {

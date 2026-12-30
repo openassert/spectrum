@@ -21,6 +21,7 @@ use crate::{
     config::Config,
     discover,
     protocol::{TestCase, TestError},
+    scheduler::Key,
 };
 
 /// What project code imports to define steps.
@@ -35,6 +36,8 @@ pub struct Support {
     pub parameters: Vec<(String, Vec<String>)>,
     /// Files with more than steps, such as hooks, which every scenario needs.
     pub always: Vec<usize>,
+    /// Whether the project has its own rule for what may run at the same time.
+    pub ruled: bool,
 }
 
 struct Feature {
@@ -56,6 +59,14 @@ pub struct Suite {
     /// Position of every definition that fits a text, once the definitions are known.
     steps: HashMap<String, Vec<Definition>>,
     always: Vec<String>,
+}
+
+/// A scenario that runs or could start, for the project's own rule.
+#[derive(Debug, Serialize)]
+pub struct Candidate<'a> {
+    key: Key,
+    /// Only the first time.
+    pickle: Option<&'a Pickle>,
 }
 
 /// A step and the definitions that match it. Exactly one is right.
@@ -188,6 +199,10 @@ impl Suite {
                 }),
             }
         }).collect())
+    }
+
+    pub fn candidate(&self, key: Key, known: bool) -> Candidate<'_> {
+        Candidate { key, pickle: (!known).then(|| &self.features[key.0].pickles[key.1]) }
     }
 
     pub fn scenario(&self, file: usize, ordinal: usize, retries: u32) -> Scenario<'_> {
