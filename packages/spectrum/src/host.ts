@@ -66,6 +66,11 @@ function freshState(index: number, config: Config): Omit<Slot, 'index'> {
   };
 }
 
+/** For a test that could not even start or end. */
+const brokenAttempt = (error: unknown) => (
+  { status: 'failed', ok: false, startedAt: Date.now(), duration: 0, errors: [reportError(error)] }
+);
+
 class Host {
   private readonly manifest: Manifest;
   private readonly config: Config;
@@ -219,8 +224,7 @@ class Host {
     } catch (error) {
       healthy = false;
       slot.test = undefined;
-      const attempt = { status: 'failed', ok: false, startedAt: Date.now(), duration: 0, errors: [reportError(error)] };
-      this.send({ t: 'result', run, ordinal: tests[0], attempt });
+      this.send({ t: 'result', run, ordinal: tests[0], attempt: brokenAttempt(error) });
     }
     if (!healthy) {
       await this.reset(slot);
@@ -278,14 +282,21 @@ class Host {
   /** As in Cucumber's workers, a slot keeps its state after a failure, and with it what `BeforeAll` hooks did. */
   private async runScenario({ run, ordinal, slot: index, retry, scenario }: RunScenario): Promise<void> {
     const slot = this.slots[index];
-    await this.preload();
-    const { runScenario } = await import('./scenario-runner.ts');
-    if (this.config.reporter.length > 0) {
-      this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now() });
+    let healthy = false;
+    try {
+      await this.preload();
+      const { runScenario } = await import('./scenario-runner.ts');
+      if (this.config.reporter.length > 0) {
+        this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now() });
+      }
+      const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry);
+      healthy = usable;
+      this.send({ t: 'result', run, ordinal, attempt });
+    } catch (error) {
+      slot.test = undefined;
+      this.send({ t: 'result', run, ordinal, attempt: brokenAttempt(error) });
     }
-    const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry);
-    this.send({ t: 'result', run, ordinal, attempt });
-    if (!usable) {
+    if (!healthy) {
       await this.reset(slot);
     }
     this.send({ t: 'done', run });

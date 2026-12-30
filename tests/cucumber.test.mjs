@@ -340,15 +340,18 @@ test('a failed BeforeAll hook fails scenarios, and a failed AfterAll hook the ru
     'features/a.feature': 'Feature: F\n  Scenario: s\n    Given nothing',
     'features/steps.ts': `${imports}\n${hook}(() => { throw new Error('no database'); });\nGiven('nothing', () => {});`
   });
-  const [before, after, broken] = await Promise.all([
+  const [before, after, broken, unsaved] = await Promise.all([
     run(project(t, files('BeforeAll'), cucumber)),
     run(project(t, files('AfterAll'), cucumber)),
-    run(project(t, { ...files('Before'), 'features/more.ts': `throw new Error('cannot load');` }, cucumber))
+    run(project(t, { ...files('Before'), 'features/more.ts': `throw new Error('cannot load');` }, cucumber)),
+    // The folder for attachments is a file.
+    run(project(t, { ...files('Before'), 'features/more.ts': `${imports}\nAfter(function () { this.attach('text'); });`, out: '' }, { outputDir: 'out', ...cucumber }))
   ]);
   assert.deepEqual([before.code, before.outcome], [1, { 'F › s': 'failed' }], before.output);
   assert.match(before.output, /BeforeAll hook \(features\/steps\.ts:7:\d+\)\n\s+no database/);
   assert.deepEqual([after.code, after.outcome], [1, { 'F › s': 'passed' }], after.output);
   assert.match(after.output, /AfterAll hook \(features\/steps\.ts:7:\d+\)\n\s+no database/);
   assert.equal(broken.code, 1);
+  assert.deepEqual([unsaved.code, unsaved.outcome], [1, { 'F › s': 'failed' }], unsaved.output);
   assert.match(broken.output, /The step definitions could not be loaded\n\s+cannot load[^]*features\/more\.ts:1/);
 });

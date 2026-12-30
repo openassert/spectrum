@@ -150,3 +150,15 @@ test('Ctrl-C lets running tests clean up', { skip: process.platform === 'win32' 
   assert.equal(readFileSync(join(root, 'cleaned'), 'utf8'), 'xx');
   assert.equal(report.totals.didNotRun, 4);
 });
+
+test('a run can stop at the first test that fails for good', async t => {
+  const root = project(t, {
+    'a.spec.ts': `${head}
+      test('flaky', ({}, info) => { expect(info.retry).toBe(1); });
+      test('broken', () => { throw new Error('no'); });
+      test('never starts', () => {});`
+  }, { concurrency: 1, retries: 1, failFast: true });
+  const { code, outcome } = await run(root);
+  assert.equal(code, 1);
+  assert.deepEqual(outcome, { flaky: 'flaky', broken: 'failed', 'never starts': 'didNotRun' });
+});

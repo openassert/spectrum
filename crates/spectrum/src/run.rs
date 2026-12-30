@@ -28,6 +28,10 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_millis(100);
+/// How many tests start before a short pause. Without it, hundreds of first requests reach the backend at the
+/// same instant, and the system it runs on may refuse connections that it has no time to accept.
+const BURST: usize = 64;
+const BURST_PAUSE: Duration = Duration::from_millis(5);
 /// A test that was running in this many crashed processes is taken to be the cause.
 const MAX_CRASHES: usize = 2;
 const MAX_REPLACEMENTS: usize = 20;
@@ -459,7 +463,9 @@ impl Runner<'_> {
             self.release_deferred(history)?;
             self.announce_tests();
             self.ask_rule();
-            while let Some(next) = self.scheduler.next() {
+            let mut started = 0;
+            while started < BURST && let Some(next) = self.scheduler.next() {
+                started += 1;
                 if self.stats.first_test_ms == 0 {
                     self.stats.first_test_ms = self.started.elapsed().as_millis() as u64;
                 }
@@ -480,7 +486,10 @@ impl Runner<'_> {
                 };
                 self.hosts.send(next.host, &command);
             }
-            match self.events.recv_timeout(TICK) {
+            if started == BURST {
+                std::thread::sleep(BURST_PAUSE);
+            }
+            match self.events.recv_timeout(if started == BURST { Duration::ZERO } else { TICK }) {
                 Ok(event) => {
                     self.handle(event, history)?;
                     // Take everything that is ready before scheduling again.

@@ -1,6 +1,6 @@
 // Runs Cucumber scenarios on one slot, with the rules of Cucumber's own runner.
 import { randomUUID } from 'node:crypto';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 
 import {
   CucumberExpression, CucumberExpressionGenerator, ParameterType, ParameterTypeRegistry, RegularExpression
