@@ -316,19 +316,20 @@ class ScenarioRun {
     };
   }
 
-  /** `usable` is false when the slot could not be prepared. */
-  async run(): Promise<{ attempt: Attempt; usable: boolean }> {
+  /** `usable` is false when the slot could not be prepared. What prepares it does not count as time of the scenario. */
+  async run(onStart: () => void): Promise<{ attempt: Attempt; usable: boolean }> {
     const { slot, running, config } = this;
     const { info } = running;
+    slot.test = running;
+    const problem = await prepare(slot, this.scenario.always, config).then(() => undefined, (error: unknown) => ({ error }));
+    const usable = !problem;
     const startedAt = performance.now();
     const startDate = Date.now();
-    let usable = true;
-    slot.test = running;
+    onStart();
     try {
-      await prepare(slot, this.scenario.always, config).catch(error => {
-        usable = false;
-        throw error;
-      });
+      if (problem) {
+        throw problem.error;
+      }
       await this.runAll();
     } catch (error) {
       this.results.push({ status: Status.FAILED, duration: duration(0) });
@@ -579,9 +580,9 @@ function duration(milliseconds: number): StepResult['duration'] {
   return { seconds, nanos: Math.round((milliseconds - seconds * 1000) * 1e6) };
 }
 
-/** `id` is what hooks and formatters call this attempt. */
+/** `id` is what hooks and formatters call this attempt. `onStart` is called once the slot is prepared. */
 export function runScenario(
-  slot: Slot, config: Config, root: string, scenario: Scenario, retry: number, id: string
+  slot: Slot, config: Config, root: string, scenario: Scenario, retry: number, id: string, onStart: () => void
 ): Promise<{ attempt: Attempt; usable: boolean }> {
-  return new ScenarioRun(slot, config, root, scenario, retry, id).run();
+  return new ScenarioRun(slot, config, root, scenario, retry, id).run(onStart);
 }

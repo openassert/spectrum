@@ -154,9 +154,10 @@ function comparable(messages) {
     const parts = Object.entries(value ?? {}).filter(([name]) => !['timestamp', 'duration', 'workerId'].includes(name)).sort(([a], [b]) => (a < b ? -1 : 1));
     return typeof value === 'object' && value !== null ? Object.fromEntries(parts.map(([name, part]) => [name, walk(part, name)])) : value;
   };
-  // Hooks of the run belong to a slot here, so they run once it gets its first scenario.
-  const early = message => 'testRunHookStarted' in message || 'testRunHookFinished' in message;
-  const ordered = [...messages.filter(message => !early(message)), ...messages.filter(early)];
+  // Hooks of the run belong to a slot here, so they run once it gets its first scenario. By then, all scenarios are announced.
+  const [assembled, rest] = [messages.filter(message => 'testCase' in message), messages.filter(message => !('testCase' in message))];
+  const start = rest.findIndex(message => 'testRunStarted' in message) + 1;
+  const ordered = [...rest.slice(0, start), ...assembled, ...rest.slice(start)];
   return ordered.filter(message => !('meta' in message)).map(message => walk(message));
 }
 
@@ -251,6 +252,9 @@ test('formatters see lost processes, failed hooks and scenarios that never ran',
   ]);
   assert.equal(before.code, 1, before.output);
   assert.match(results(hooks)[0], /^0,false,FAILED BeforeAll hook "database" \(features\/steps\.ts:2:\d+\),SKIPPED$/);
+  assert.deepEqual(messagesIn(hooks).map(message => Object.keys(message)[0]).filter(kind => /RunHook|Case/.test(kind)), [
+    'testCase', 'testRunHookStarted', 'testRunHookFinished', 'testCaseStarted', 'testCaseFinished', 'testRunHookStarted', 'testRunHookFinished'
+  ]);
   const [failed] = only(messagesIn(hooks), 'testRunHookFinished');
   assert.deepEqual([failed.result.status, failed.result.exception.message], ['FAILED', 'no database']);
   assert.equal(fast.code, 1, fast.output);

@@ -288,12 +288,13 @@ class Host {
       await this.preload();
       const { runScenario } = await import('./scenario-runner.ts');
       const id = randomUUID();
-      if (isFollowed(this.config)) {
-        this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now(), id });
-      }
-      const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry, id);
+      const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry, id, () => {
+        if (isFollowed(this.config)) {
+          this.reportRunHooks(slot);
+          this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now(), id });
+        }
+      });
       healthy = usable;
-      this.reportRunHooks(slot);
       this.send({ t: 'result', run, ordinal, attempt });
     } catch (error) {
       slot.test = undefined;
