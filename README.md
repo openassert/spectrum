@@ -269,14 +269,16 @@ tests into one run rather than several: a few long tests keep every separate run
 ## Coming from Playwright
 
 The API follows the parts of `@playwright/test` that API tests use: `test`, `describe`, hooks, `test.extend` with test and
-worker fixtures, `test.use`, `test.step`, `testInfo`, `request`, and `expect` with soft and polled assertions. An alias
-lets existing specs run without edits:
+worker fixtures, `test.use`, `test.step`, `testInfo`, `request` with `storageState`, and `expect` with soft and polled
+assertions. An alias lets existing specs run without edits:
 
 ```json
 { "alias": { "@playwright/test": "@openassert/spectrum" } }
 ```
 
-There are no browser fixtures, projects or traces.
+A few API tests also need a page. For those, `browser`, `context`, `page` and assertions about them come from the Playwright
+that your project has installed. There are no projects or traces, and spectrum is not meant for suites that mostly use
+browsers.
 
 When a redirect leads to another origin, only harmless headers such as `accept` and `content-type` go along. Any other
 header, from `extraHTTPHeaders` or from the call, could be a credential. If the other origin needs them, use

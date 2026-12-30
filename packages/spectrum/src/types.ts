@@ -10,14 +10,14 @@ type Body<Args> = (args: Args, info: TestInfo) => Awaitable<unknown>;
 export type Use<T> = (value: T) => Promise<void>;
 export type FixtureFunction<T, Args> = (args: Args, use: Use<T>, info: TestInfo) => unknown;
 type FixtureValue<T, Args> = T | FixtureFunction<T, Args>;
-interface Options { auto?: boolean; option?: boolean; timeout?: number }
+interface Options { auto?: boolean; option?: boolean; timeout?: number; box?: boolean | 'self'; title?: string }
 
 export type Fixtures<T extends {}, W extends {}, Args extends {}, WorkerArgs extends {}> = {
   [K in keyof W]?: FixtureValue<W[K], W & WorkerArgs> | [FixtureValue<W[K], W & WorkerArgs>, Options & { scope: 'worker' }];
 } & {
   [K in keyof T]?: FixtureValue<T[K], T & W & Args & WorkerArgs> | [FixtureValue<T[K], T & W & Args & WorkerArgs>, Options & { scope?: 'test' }];
 } & {
-  [K in keyof Args]?: FixtureValue<Args[K], T & W & Args & WorkerArgs> | [FixtureValue<Args[K], T & W & Args & WorkerArgs>, Options];
+  [K in keyof Args]?: FixtureValue<Args[K], T & W & Args & WorkerArgs> | [FixtureValue<Args[K], T & W & Args & WorkerArgs>, Options & { scope?: 'test' | 'worker' }];
 };
 
 interface Declare<Args> {
@@ -75,6 +75,7 @@ export type BaseTest = TestType<BuiltinOptions & { request: RequestContext }, {}
 interface AsymmetricMatchers {
   objectContaining(sample: Record<string, unknown>): any;
   arrayContaining(sample: readonly unknown[]): any;
+  arrayOf(sample: unknown): any;
   stringContaining(sample: string): any;
   stringMatching(sample: string | RegExp): any;
   closeTo(sample: number, precision?: number): any;

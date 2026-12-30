@@ -1,11 +1,11 @@
 // HTTP client for tests. All contexts of a process share one pool of connections, so opening a
 // context per call costs nothing.
 import { constants } from 'node:buffer';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type { ReadStream } from 'node:fs';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
@@ -25,6 +25,19 @@ export interface ContextOptions {
   /** Bytes a response may have, also once it is decompressed. 0 means no limit. */
   maxResponseSize?: number;
   failOnStatusCode?: boolean;
+  /** Cookies to start with, or the path of a file with them. */
+  storageState?: string | StorageState;
+}
+
+/** In the form that Playwright saves. Only browsers use what is in `origins`, so it is passed on as it is. */
+export interface StorageState {
+  cookies: {
+    name: string; value: string; domain: string; path: string;
+    /** Seconds since the epoch. -1 for a cookie that ends with the session. */
+    expires: number;
+    httpOnly: boolean; secure: boolean; sameSite: 'Strict' | 'Lax' | 'None';
+  }[];
+  origins: { origin: string; localStorage: { name: string; value: string }[] }[];
 }
 
 export interface RequestOptions {
@@ -75,7 +88,9 @@ export function configureResponseSize(limit: number): void {
   defaultMaxResponseSize = limit;
 }
 
-interface Cookie { name: string; value: string; domain: string; hostOnly: boolean; path: string; secure: boolean; expires: number }
+interface Cookie {
+  name: string; value: string; domain: string; hostOnly: boolean; path: string; secure: boolean; httpOnly: boolean; sameSite: string; expires: number;
+}
 
 /**
  * False for addresses and for names like `com` or `localhost`, whose subdomains belong to different sites.
@@ -114,6 +129,8 @@ class CookieJar {
         hostOnly: !domain,
         path: settings.get('path')?.startsWith('/') ? settings.get('path')! : url.pathname.replace(/\/[^/]*$/, '') || '/',
         secure: settings.has('secure'),
+        httpOnly: settings.has('httponly'),
+        sameSite: settings.get('samesite') ?? 'Lax',
         expires: maxAge !== undefined ? Date.now() + Number(maxAge) * 1000
           : settings.has('expires') ? Date.parse(settings.get('expires')!) || Infinity : Infinity
       };
@@ -124,6 +141,20 @@ class CookieJar {
         this.cookies.push(cookie);
       }
     }
+  }
+
+  restore(saved: StorageState['cookies']): void {
+    this.cookies = saved.map(({ domain, expires, ...cookie }) => ({
+      ...cookie, domain: domain.replace(/^\./, '').toLowerCase(), hostOnly: !domain.startsWith('.'), expires: expires < 0 ? Infinity : expires * 1000
+    }));
+  }
+
+  save(): StorageState['cookies'] {
+    const names = { strict: 'Strict', none: 'None' } as Record<string, 'Strict' | 'None'>;
+    return this.cookies.filter(({ expires }) => expires > Date.now()).map(({ name, value, domain, hostOnly, path, expires, httpOnly, secure, sameSite }) => ({
+      name, value, domain: hostOnly ? domain : `.${domain}`, path, expires: expires === Infinity ? -1 : expires / 1000,
+      httpOnly, secure, sameSite: names[sameSite.toLowerCase()] ?? 'Lax'
+    }));
   }
 
   header(url: URL): string {
@@ -318,10 +349,23 @@ function exchange(options: Exchange): Promise<{ message: http.IncomingMessage; c
 export class RequestContext {
   private readonly options: ContextOptions;
   private readonly cookies = new CookieJar();
+  private readonly origins: StorageState['origins'];
   private disposed = false;
 
-  constructor(options: ContextOptions) {
+  constructor(options: ContextOptions, state?: StorageState) {
     this.options = options;
+    this.cookies.restore(state?.cookies ?? []);
+    this.origins = state?.origins ?? [];
+  }
+
+  /** The cookies so far. Another context can start with them, also one of a browser. */
+  async storageState({ path }: { path?: string } = {}): Promise<StorageState> {
+    const state = { cookies: this.cookies.save(), origins: this.origins };
+    if (path) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, JSON.stringify(state, null, 2));
+    }
+    return state;
   }
 
   get(url: string, options?: RequestOptions): Promise<ApiResponse> {
@@ -463,5 +507,6 @@ export class RequestContext {
 }
 
 export async function newContext(options: ContextOptions = {}): Promise<RequestContext> {
-  return new RequestContext(options);
+  const { storageState } = options;
+  return new RequestContext(options, typeof storageState === 'string' ? JSON.parse(await readFile(storageState, 'utf8')) as StorageState : storageState);
 }

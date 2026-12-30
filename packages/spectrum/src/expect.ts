@@ -2,6 +2,7 @@
 import { expect as jestExpect } from 'expect';
 import * as matcherUtils from 'jest-matcher-utils';
 
+import { expectOfBrowser, isOfBrowser } from './browser.ts';
 import { currentScope } from './context.ts';
 import type { ApiResponse } from './request.ts';
 import type { Expect } from './types.ts';
@@ -61,7 +62,7 @@ const builtinMatchers: Record<string, CustomMatcher> = {
     const response = received as ApiResponse;
     return {
       pass: response.ok(),
-      message: () => `Expected ${publicAddress(response.url())} ${response.ok() ? 'not ' : ''}to answer with a 2xx status, but got ${response.status()} ${response.statusText()}\n\n${response.preview()}`
+      message: () => `Expected ${publicAddress(response.url())} ${response.ok() ? 'not ' : ''}to answer with a 2xx status, but got ${response.status()} ${response.statusText()}\n\n${response.preview?.() ?? ''}`
     };
   }
 };
@@ -104,6 +105,10 @@ function matchers(received: unknown, settings: Settings, negated = false): any {
       const matcher = custom(name);
       if (matcher) {
         return (...args: unknown[]) => settle(() => callCustom(matcher, received, args, negated), settings);
+      }
+      if (isOfBrowser(received) && !(name in target)) {
+        const assertion = expectOfBrowser(received);
+        return (...args: unknown[]) => settle(() => (negated ? assertion.not : assertion)[name](...args), settings);
       }
       const value = target[name];
       if (name === 'resolves' || name === 'rejects') {
@@ -170,7 +175,7 @@ const options = (value: string | { message?: string } | undefined) => (typeof va
 
 function create(base: Settings): Expect {
   const expectation = (received: unknown, message?: string | { message?: string }) => matchers(received, { ...base, ...options(message) });
-  const { objectContaining, arrayContaining, stringContaining, stringMatching, closeTo } = jestExpect.not as any;
+  const { objectContaining, arrayContaining, arrayOf, stringContaining, stringMatching, closeTo } = jestExpect.not as any;
   return Object.assign(expectation, {
     any: jestExpect.any,
     anything: jestExpect.anything,
@@ -180,7 +185,7 @@ function create(base: Settings): Expect {
     stringContaining: jestExpect.stringContaining,
     stringMatching: jestExpect.stringMatching,
     closeTo: jestExpect.closeTo,
-    not: { objectContaining, arrayContaining, stringContaining, stringMatching, closeTo },
+    not: { objectContaining, arrayContaining, arrayOf, stringContaining, stringMatching, closeTo },
     soft: (received: unknown, message?: string | { message?: string }) => matchers(received, { ...base, ...options(message), soft: true }),
     poll: (callback: () => unknown, settings?: string | PollSettings) => (
       poll(callback, { timeout: base.timeout, ...options(settings) }, base.soft)

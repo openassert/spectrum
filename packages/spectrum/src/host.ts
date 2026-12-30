@@ -6,6 +6,7 @@ import { connectToParent, ignoreSignals } from './connection.ts';
 import type { Connection } from './connection.ts';
 import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
+import { configureBrowsers } from './browser.ts';
 import { currentScope, isFollowed, isolateEnvironment, isolateGlobals, runInScope, runPackage, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { common, Library } from './cucumber.ts';
@@ -41,6 +42,7 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
   configureErrors({ modules, root: manifest.root, maps: manifest.maps });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);
+  configureBrowsers({ root: manifest.root, expectTimeout: manifest.config.expectTimeout });
   configureResponseSize(manifest.config.maxResponseSize);
   if (process.env.SPECTRUM_ROLE === 'global') {
     startGlobalHost(manifest);
