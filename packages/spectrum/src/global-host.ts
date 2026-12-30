@@ -1,12 +1,12 @@
 // Runs the project's global setup and teardown. A hook file either exports a function, or it is a
 // plain script that does its work while it loads and is done when nothing is left to wait for.
-import { pathToFileURL } from 'node:url';
 
 import { startClock } from './clock.ts';
 import { connectToParent } from './connection.ts';
 import type { Config } from './context.ts';
 import { reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
+import { importFile } from './modules.ts';
 
 /** What a global setup or teardown function receives. */
 export interface GlobalConfig {
@@ -118,7 +118,7 @@ export function startGlobalHost({ root, config }: { root: string; config: Config
 
   async function runFile(path: string, onResult: (result: unknown) => void): Promise<{ script: boolean }> {
     process.argv[1] = path;
-    const { default: hook } = await import(pathToFileURL(path).href) as { default?: unknown };
+    const { default: hook } = await importFile(path) as { default?: unknown };
     if (typeof hook !== 'function') {
       return { script: true };
     }

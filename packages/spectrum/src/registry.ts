@@ -100,7 +100,7 @@ function callerPlace(file: FileSuite, below: Function): Place {
   Error.stackTraceLimit = 1;
   Error.captureStackTrace(holder, below);
   Error.stackTraceLimit = limit;
-  const match = /(file:\/\/[^\s?()]+)(?:\?[^:\s()]*)?:(\d+):(\d+)/.exec(holder.stack ?? '');
+  const match = /(file:\/\/[^\s()]+?):(\d+):(\d+)/.exec(holder.stack ?? '');
   return match ? originalPosition(match[1], Number(match[2]), Number(match[3])) ?? NOWHERE : NOWHERE;
 }
 

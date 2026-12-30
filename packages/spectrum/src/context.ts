@@ -3,6 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import type { FixtureStore } from './fixtures.ts';
+import type { Instances } from './modules.ts';
 import type { FileSuite } from './registry.ts';
 import type { RunningTest } from './runner.ts';
 
@@ -33,8 +34,8 @@ export interface Config {
 /** The equivalent of one worker process: own module copies, own globals, own worker fixtures. */
 export interface Slot {
   index: number;
-  /** Grows whenever the slot starts over with fresh state. */
-  generation: number;
+  /** Its own copies of the project's modules. */
+  modules: Instances;
   globals: Map<string, unknown>;
   /** Environment variables this slot changed. `undefined` stands for a removed one. */
   environment: Map<string, string | undefined>;

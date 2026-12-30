@@ -1,6 +1,5 @@
 // The Node side of the protocol: loads spec files into slots and runs what it is told to run.
 import { relative } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { connectToParent } from './connection.ts';
 import type { Connection } from './connection.ts';
@@ -9,11 +8,12 @@ import { longestBlock, startClock } from './clock.ts';
 import { currentScope, isolateEnvironment, isolateGlobals, runInScope, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
 import { configureErrors, reportError } from './errors.ts';
-import type { CompiledModule } from './errors.ts';
 import { configureExpect } from './expect.ts';
 import { FixtureStore } from './fixtures.ts';
 import { startGlobalHost } from './global-host.ts';
 import { installHelpers } from './helpers.ts';
+import { configureModules, importFile } from './modules.ts';
+import type { CompiledModule } from './modules.ts';
 import { collect, FileSuite } from './registry.ts';
 import { startReporterHost } from './reporter-host.ts';
 import { configureRequests, configureResponseSize, requestCount } from './request.ts';
@@ -27,6 +27,7 @@ type Command = Load | Run | { t: 'exit' };
 const HEARTBEAT = 500;
 
 export function start(manifest: Manifest, modules: Map<string, CompiledModule>): void {
+  configureModules({ modules });
   configureErrors({ modules, root: manifest.root });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);
@@ -41,8 +42,9 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
 }
 
 /** Everything a new worker process would start without. */
-function freshState(index: number): Omit<Slot, 'index' | 'generation'> {
+function freshState(index: number): Omit<Slot, 'index'> {
   return {
+    modules: new Map(),
     globals: new Map(),
     // The names Playwright uses. Suites read them to tell a worker from the process that lists tests.
     environment: new Map([['TEST_WORKER_INDEX', String(index)], ['TEST_PARALLEL_INDEX', String(index)]]),
@@ -64,7 +66,7 @@ class Host {
     this.config = manifest.config;
     this.slots = Array.from({ length: Number(process.env.SPECTRUM_SLOTS) }, (_, position) => {
       const index = Number(process.env.SPECTRUM_FIRST_SLOT) + position;
-      return { index, generation: 0, ...freshState(index) };
+      return { index, ...freshState(index) };
     });
     isolateGlobals(manifest.globals);
     isolateEnvironment();
@@ -141,7 +143,7 @@ class Host {
       const file = new FileSuite(path, wantLines);
       const scope = new Scope(slot, 'spec file', file);
       loading = this.preload().then(() => runInScope(scope, async () => {
-        await import(`${pathToFileURL(path).href}?spectrum=${slot.index}.${slot.generation}`);
+        await importFile(path, slot.modules);
         file.loaded = true;
         return file;
       }));
@@ -154,7 +156,7 @@ class Host {
   private preload(): Promise<void> {
     this.preloaded ??= (async () => {
       for (const path of this.config.preload) {
-        await import(pathToFileURL(path).href);
+        await importFile(path);
       }
     })();
     return this.preloaded;
@@ -206,7 +208,6 @@ class Host {
   private async reset(slot: Slot): Promise<void> {
     await this.stopFixtures(slot);
     Object.assign(slot, freshState(slot.index));
-    slot.generation += 1;
   }
 
   private async stopFixtures(slot: Slot): Promise<void> {

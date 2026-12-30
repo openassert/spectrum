@@ -5,7 +5,8 @@ import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 
-export interface CompiledModule { path: string; map: string; shared: boolean }
+import type { CompiledModule } from './modules.ts';
+
 export interface ReportedError {
   /** The error's class. Empty when something else than an error was thrown. */
   name: string;
@@ -53,7 +54,7 @@ export function originalPosition(url: string, line: number, column: number): Fra
   return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 };
 }
 
-const FRAME = /(file:\/\/[^\s?()]+)(?:\?[^:\s()]*)?:(\d+):(\d+)/;
+const FRAME = /(file:\/\/[^\s()]+?):(\d+):(\d+)/;
 
 /** The project's own frames, innermost first. */
 export function projectFrames(stack: string): Frame[] {

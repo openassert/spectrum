@@ -22,6 +22,7 @@ use oxc::{
     semantic::SemanticBuilder,
     span::SourceType,
     transformer::{HelperLoaderMode, TransformOptions, Transformer},
+    transformer_plugins::ModuleRunnerTransform,
 };
 use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 use rayon::prelude::*;
@@ -32,6 +33,7 @@ pub const PACKAGE: &str = "@openassert/spectrum";
 
 #[derive(Debug, Default, Serialize)]
 pub struct Module {
+    /// The body of a function, which receives everything that connects the module to others.
     pub code: String,
     pub map: String,
     /// Import specifier to absolute path. Anything missing here is left to Node.
@@ -124,7 +126,7 @@ impl<'c> Compiler<'c> {
         if extension == "json" {
             let value: serde_json::Value = serde_json::from_str(&source)
                 .map_err(|error| anyhow::anyhow!("Invalid JSON in {}: {error}", path.display()))?;
-            let code = format!("export default {value};");
+            let code = format!("__vite_ssr_exports__.default = {value};");
             return Ok(Compiled::Module(Module { code, shared, ..Module::default() }, BTreeSet::new()));
         }
         let Ok(source_type) = SourceType::from_path(path) else { return Ok(Compiled::External) };
@@ -168,6 +170,7 @@ impl<'c> Compiler<'c> {
             .filter_map(|specifier| Some((specifier.clone(), self.resolve(path, &specifier)?)))
             .collect();
 
+        ModuleRunnerTransform::new().transform(&allocator, &mut program, transformed.scoping);
         let printed = Codegen::new()
             .with_options(CodegenOptions {
                 source_map_path: Some(path.to_path_buf()),

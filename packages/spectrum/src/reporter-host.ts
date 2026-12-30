@@ -1,11 +1,11 @@
 // Runs the project's reporters in a process of their own and feeds them what the Rust side sees.
 import { relative } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { connectToParent } from './connection.ts';
 import type { Config } from './context.ts';
 import { reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
+import { importFile } from './modules.ts';
 import type {
   FullConfig, FullProject, FullResult, Location, Reporter, Suite, TestCase, TestError, TestResult, TestStep
 } from './reporter-types.ts';
@@ -213,11 +213,11 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
 
   async function load(): Promise<void> {
     for (const path of config.preload) {
-      await import(pathToFileURL(path).href);
+      await importFile(path);
     }
     for (const { name, path, options } of config.reporter) {
       try {
-        let { default: Class } = await import(pathToFileURL(path).href) as { default?: any };
+        let { default: Class } = await importFile(path) as { default?: any };
         Class = Class?.default ?? Class;
         if (typeof Class !== 'function') {
           throw new Error('It has no class as its default export');
