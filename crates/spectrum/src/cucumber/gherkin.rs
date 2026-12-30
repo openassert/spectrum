@@ -718,3 +718,58 @@ impl<'d> Compiler<'d> {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pickles_of(text: &str) -> Vec<Pickle> {
+        pickles(&parse("a.feature", text).unwrap())
+    }
+
+    #[test]
+    fn every_language_has_all_keywords() {
+        assert!(LANGUAGES.len() > 70);
+        for (name, dialect) in LANGUAGES.iter() {
+            for words in [&dialect.feature, &dialect.background, &dialect.scenario, &dialect.scenario_outline, &dialect.examples, &dialect.given] {
+                assert!(!words.is_empty(), "{name}");
+            }
+        }
+        let found = pickles_of("# language: fr\n@x\nFonctionnalité: f\n  Contexte:\n    Soit a\n  Scénario: s\n    Quand b\n    Et que c\n    * d");
+        let steps: Vec<_> = found[0].steps.iter().map(|step| (step.keyword.as_str(), step.text.as_str(), step.kind)).collect();
+        assert_eq!(steps, [
+            ("Soit ", "a", KeywordType::Context),
+            ("Quand ", "b", KeywordType::Action),
+            ("Et que ", "c", KeywordType::Action),
+            ("* ", "d", KeywordType::Unknown),
+        ]);
+    }
+
+    #[test]
+    fn examples_fill_steps_and_arguments() {
+        let found = pickles_of(
+            "@f\nFeature: f\n  Rule: r\n    @s\n    Scenario Outline: <a> and <b>\n      Given <a>\n        | <b> | x\\|<a>\\n |\n      When text\n        \"\"\"<a>\n          <b>\n        \"\"\"\n      @e\n      Examples:\n        | a | b |\n        | 1 | $1 |\n        | <b> | 2 |",
+        );
+        let shown = serde_json::to_value(&found[1]).unwrap();
+        assert_eq!(found.iter().map(|pickle| (pickle.name.as_str(), pickle.location.line)).collect::<Vec<_>>(), [("1 and $1", 15), ("2 and 2", 16)]);
+        assert_eq!(shown["tags"].as_array().unwrap().iter().map(|tag| tag["name"].as_str().unwrap()).collect::<Vec<_>>(), ["@f", "@s", "@e"]);
+        assert_eq!(shown["steps"][0]["argument"]["dataTable"]["rows"][0]["cells"][1]["value"], "x|2\n");
+        assert_eq!(shown["steps"][1]["argument"]["docString"], serde_json::json!({ "content": "  2", "mediaType": "2" }));
+        assert_eq!(found[1].rule.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn explains_mistakes() {
+        for (text, problem) in [
+            ("Given x", "1: Expected a feature, but found `Given x`"),
+            ("Feature: f\n  Scenario: s\n    Given x\n    Gven y", "4: Expected a step, but found `Gven y`"),
+            ("Feature: f\n  Scenario: s\n    Given x\n      | a |\n      | b | c |", "5: This row has another number of cells than the first one"),
+            ("Feature: f\n  Scenario: s\n    Given x\n    \"\"\"\n    open", "4: This text has no end"),
+            ("Feature: f\n  Scenario: s\n  @tag", "3: Expected a scenario, a rule or examples below these tags, but the file ends here"),
+            ("@a b\nFeature: f", "1: A tag may not contain whitespace: `@a b`"),
+            ("# language: xx\nFeature: f", "1: Unknown language `xx`"),
+        ] {
+            assert_eq!(parse("a.feature", text).unwrap_err(), format!("a.feature:{problem}"));
+        }
+    }
+}

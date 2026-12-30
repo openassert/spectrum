@@ -6,6 +6,8 @@
   "keywords": [
     "api",
     "api-testing",
+    "bdd",
+    "cucumber",
     "http",
     "integration-testing",
     "playwright",

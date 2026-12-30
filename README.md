@@ -67,6 +67,7 @@ spectrum                      # run everything
 spectrum users orders         # only files whose path contains one of these
 spectrum --grep @smoke -j 120 # filter by title or tag, 120 tests at once
 spectrum --list               # show what would run
+spectrum --fail-fast          # start no more tests after the first failure
 spectrum --json report.json   # also write a report
 ```
 
@@ -97,6 +98,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `grep`, `grepInvert` | | Filter by file, title and tags |
 | `limits` | | Cap how many matching tests run at once |
 | `exclusive` | | Matching tests run alone in a separate process, for CPU-heavy work |
+| `failFast` | `false` | Start no more tests after the first one that failed, also `--fail-fast` |
 | `backoff` | on for 429 and 503 | Lower the concurrency while the backend is overloaded |
 | `use` | | Fixture options for every test |
 | `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
@@ -106,6 +108,7 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
 | `alias` | | Replace import specifiers, in your code and in packages |
 | `shared` | | Project modules that all slots of a process share |
+| `cucumber` | | Run Cucumber features instead of specs, see below |
 | `outputDir` | `test-results` | Attachments of failed tests |
 | `hangTimeout` | 60000 | Replace a Node process that is silent for this long |
 
@@ -174,6 +177,48 @@ export default class Slowest implements Reporter {
 - A reporter that cannot be loaded stops the run before the first test. One that throws later is logged, and the run continues.
 - Steps are those from `test.step`. `stdout` holds everything a test printed, to either stream.
 - Playwright's built-in reporters, such as `html`, are not included. Use `--json` for a machine-readable report.
+
+## Cucumber features
+
+With a `cucumber` part in the config, spectrum runs feature files instead of specs. Step definitions stay as they are,
+because imports of `@cucumber/cucumber` lead to spectrum's own implementation of its API.
+
+```json
+{
+  "concurrency": 50,
+  "retries": 1,
+  "cucumber": {
+    "paths": ["features/**/*.feature"],
+    "import": ["features/support/**/*.ts", "features/steps/**/*.ts"],
+    "tags": "not @wip",
+    "retryTagFilter": "@flaky",
+    "worldParameters": { "region": "eu" }
+  }
+}
+```
+
+```sh
+spectrum --tags "@smoke and not @slow"  # instead of the tags from the config
+spectrum features/login.feature:12      # the scenario or example in this line
+spectrum --list                         # also names steps without a definition, or with several
+```
+
+A slot plays the part of one of Cucumber's workers:
+
+- `BeforeAll` and `AfterAll` hooks run once in every slot that runs scenarios. A slot keeps its state between scenarios,
+  also after a failure. Each scenario has its own World.
+- Every slot has its own copy of the project's modules, but slots share processes. See
+  [what is not isolated](#what-is-not-isolated).
+- A slot only loads step files that its scenarios need. Files that also define hooks, a World, parameter types or
+  timeouts are always loaded.
+- Steps and hooks that come from a package count for all slots.
+- `setParallelCanAssign` decides which scenarios run at the same time. If a few scenarios only share an account, `limits`
+  is simpler.
+- `timeout` does not apply. Steps and hooks have their own, 5 seconds unless `setDefaultTimeout` changes it.
+
+Cucumber's formatters are not supported yet. The summary, `--json` and [reporters](#reporters) work as for specs.
+
+For types, keep `@cucumber/cucumber` installed or import from `@openassert/spectrum/cucumber`.
 
 ## Choosing the concurrency
 
