@@ -234,6 +234,18 @@ function prepare(slot: Slot, always: string[], config: Config): Promise<void> {
   return library.ready;
 }
 
+/** Prepares a slot before it has a scenario. The first one tells what was printed and what went wrong. */
+export async function prepareSlot(slot: Slot, always: string[], config: Config): Promise<void> {
+  const running = new RunningScenario(new TestInfo({
+    title: 'BeforeAll', id: '', titlePath: [], file: '', line: 0, tags: [], annotations: [], retry: 0, slot: slot.index, timeout: 0,
+    outputRoot: config.outputDir, project: { name: '', retries: 0, timeout: 0, use: config.use }, expectedStatus: 'passed', onTimeoutChange: () => {}
+  }));
+  slot.test = running;
+  await prepare(slot, always, config).catch(() => {});
+  slot.test = undefined;
+  slot.library.prepared = { output: running.output, errors: running.info.errors };
+}
+
 /** Runs all of them, also when one fails. */
 async function runHooksOfRun(slot: Slot, kind: string, hooks: HookDefinition[], config: Config): Promise<unknown[]> {
   const errors: unknown[] = [];
@@ -255,11 +267,15 @@ async function runHooksOfRun(slot: Slot, kind: string, hooks: HookDefinition[], 
   return errors;
 }
 
-/** Runs the `AfterAll` hooks of a slot that ran scenarios. */
+/** Runs the `AfterAll` hooks of a slot that was prepared. */
 export async function finishSlot(slot: Slot, config: Config): Promise<unknown[]> {
   const { library } = slot;
-  const prepared = await library.ready?.then(() => true, () => true);
-  return prepared ? runHooksOfRun(slot, 'AfterAll', [...common.afterAll, ...library.afterAll].reverse(), config) : [];
+  if (!library.ready) {
+    return [];
+  }
+  const problems = await library.ready.then(() => [], (error: unknown) => [isReported(error) ? error : reportError(error)]);
+  const errors = library.told ? [] : [...problems, ...library.prepared?.errors ?? []];
+  return [...errors, ...await runHooksOfRun(slot, 'AfterAll', [...common.afterAll, ...library.afterAll].reverse(), config)];
 }
 
 /** Says where an error happened, without changing the error itself. */
@@ -322,6 +338,13 @@ class ScenarioRun {
     const { info } = running;
     slot.test = running;
     const problem = await prepare(slot, this.scenario.always, config).then(() => undefined, (error: unknown) => ({ error }));
+    const { prepared } = slot.library;
+    if (prepared) {
+      running.write(prepared.output);
+      info.errors.push(...prepared.errors);
+      slot.library.prepared = undefined;
+    }
+    slot.library.told = true;
     const usable = !problem;
     const startedAt = performance.now();
     const startDate = Date.now();

@@ -19,6 +19,8 @@ pub enum Command<'a> {
     Run { run: u64, file: usize, path: &'a str, slot: usize, tests: &'a [usize], retry: u32, serial: bool },
     /// Load all modules with step definitions once and report what they define.
     Support { files: &'a [String] },
+    /// Load hooks and run those that every slot needs once, before it gets its first scenario.
+    Prepare { slot: usize, always: &'a [String] },
     /// Run a scenario on one slot.
     Scenario { run: u64, ordinal: usize, slot: usize, retry: u32, scenario: Scenario<'a> },
     /// Ask the project's own rule which scenarios may start beside those that are running.
@@ -132,6 +134,8 @@ pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
     Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
     Support { support: Option<Support>, error: Option<TestError> },
+    /// The slot can run scenarios. If something went wrong, its next scenario tells.
+    Prepared { slot: usize },
     /// Which candidates may start, and which not. Others were not needed.
     Decided {
         #[serde(default)]

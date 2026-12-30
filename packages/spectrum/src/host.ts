@@ -27,11 +27,12 @@ interface Manifest { root: string; config: Config; globals: string[]; maps: stri
 interface Load { t: 'load'; run: number | null; file: number; path: string; slot: number }
 interface Run { t: 'run'; run: number; path: string; slot: number; tests: number[]; retry: number; serial: boolean }
 interface ListSupport { t: 'support'; files: string[] }
+interface Prepare { t: 'prepare'; slot: number; always: string[] }
 interface RunScenario { t: 'scenario'; run: number; ordinal: number; slot: number; retry: number; scenario: Scenario }
 type Key = [file: number, ordinal: number];
 interface Candidate { key: Key; /** Only the first time. */ pickle: Pickle | null }
 interface MayStart { t: 'mayStart'; candidates: Candidate[]; running: Candidate[]; room: number }
-type Command = Load | Run | ListSupport | RunScenario | MayStart | { t: 'exit' };
+type Command = Load | Run | ListSupport | Prepare | RunScenario | MayStart | { t: 'exit' };
 
 const HEARTBEAT = 500;
 
@@ -160,6 +161,8 @@ class Host {
     } else if (command.t === 'mayStart') {
       await this.listed;
       this.decide(command);
+    } else if (command.t === 'prepare') {
+      await this.prepare(command);
     } else if (command.t === 'scenario') {
       await this.runScenario(command);
     } else {
@@ -277,6 +280,18 @@ class Host {
       this.send({ t: 'decided', allowed, refused });
     } catch (error) {
       this.send({ t: 'decided', error: reportError(error) });
+    }
+  }
+
+  private async prepare({ slot: index, always }: Prepare): Promise<void> {
+    const slot = this.slots[index];
+    try {
+      await this.preload();
+      const { prepareSlot } = await import('./scenario-runner.ts');
+      await prepareSlot(slot, always, this.config);
+      this.reportRunHooks(slot);
+    } finally {
+      this.send({ t: 'prepared', slot: index });
     }
   }
 

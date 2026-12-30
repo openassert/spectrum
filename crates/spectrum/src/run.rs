@@ -385,6 +385,7 @@ impl Runner<'_> {
             self.rule = Some(Rule::default());
             self.scheduler.use_rule();
         }
+        self.scheduler.use_preparation();
         let suite = self.suite.as_mut().expect("only called for features");
         suite.connect(&self.root, support)?;
         let immediate = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file));
@@ -479,8 +480,8 @@ impl Runner<'_> {
             self.interrupt();
             self.release_deferred(history)?;
             self.announce_tests();
+            let mut started = self.prepare_slots();
             self.ask_rule();
-            let mut started = 0;
             while started < BURST && let Some(next) = self.scheduler.next() {
                 started += 1;
                 if self.stats.first_test_ms == 0 {
@@ -522,6 +523,16 @@ impl Runner<'_> {
             self.reporter.progress(self.scheduler.running());
         }
         Ok(())
+    }
+
+    /// Returns how many slots begin to prepare themselves.
+    fn prepare_slots(&mut self) -> usize {
+        let Some(suite) = &self.suite else { return 0 };
+        let slots = self.scheduler.start_preparing(BURST);
+        for &(host, slot) in &slots {
+            self.hosts.send(host, &Command::Prepare { slot, always: suite.always() });
+        }
+        slots.len()
     }
 
     fn ask_rule(&mut self) {
@@ -697,7 +708,9 @@ impl Runner<'_> {
             }
             Event::Message { host, epoch, message } if self.hosts.is_current(host, epoch) => {
                 self.hosts.seen(host);
-                if let Message::Decided { allowed, refused, error } = message {
+                if let Message::Prepared { slot } = message {
+                    self.scheduler.prepared(host, slot);
+                } else if let Message::Decided { allowed, refused, error } = message {
                     if let Some(error) = error {
                         self.add_error(error);
                         bail!("The rule from setParallelCanAssign failed");
@@ -760,7 +773,7 @@ impl Runner<'_> {
                 self.add_error(error);
             }
             Message::Bye { stats } => self.stats.add_host(&stats),
-            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Decided { .. } | Message::Ping => {}
+            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Decided { .. } | Message::Prepared { .. } | Message::Ping => {}
             Message::Finished { .. } | Message::Ready { .. } => {}
         }
     }
@@ -938,15 +951,23 @@ impl Runner<'_> {
         for host in 0..self.hosts.len() {
             self.hosts.send(host, &Command::Exit);
         }
-        let deadline = Instant::now() + EXIT_GRACE;
+        let mut deadline = Instant::now() + EXIT_GRACE;
+        let hang = Duration::from_millis(self.config.hang_timeout);
         while !waiting.is_empty() && Instant::now() < deadline && self.interrupts.load(Ordering::SeqCst) < 2 {
+            // Slots that were not needed in the end may still wait for something that they have to give back.
+            if waiting.iter().any(|&host| self.scheduler.is_preparing(host) && self.hosts.silent_for(host) < hang) {
+                deadline = Instant::now() + EXIT_GRACE;
+            }
             match self.events.recv_timeout(TICK) {
                 Ok(Event::Gone { host, epoch }) if self.hosts.is_current(host, epoch) => {
                     waiting.remove(&host);
                 }
                 Ok(Event::Message { host, epoch, message }) if self.hosts.is_current(host, epoch) => {
-                    if matches!(message, Message::Bye { .. }) {
-                        waiting.remove(&host);
+                    self.hosts.seen(host);
+                    match message {
+                        Message::Bye { .. } => _ = waiting.remove(&host),
+                        Message::Prepared { slot } => self.scheduler.prepared(host, slot),
+                        _ => {}
                     }
                     self.message(message);
                 }

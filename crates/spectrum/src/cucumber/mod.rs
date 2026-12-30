@@ -183,6 +183,11 @@ impl Suite {
         &self.imports
     }
 
+    /// Files that every slot loads before its first scenario.
+    pub fn always(&self) -> &[String] {
+        &self.always
+    }
+
     /// Finds the definitions for every step.
     pub fn connect(&mut self, root: &Path, support: Support) -> Result<()> {
         let name = |file: usize| Path::new(&self.imports[file]).strip_prefix(root).unwrap_or(Path::new(&self.imports[file])).display();

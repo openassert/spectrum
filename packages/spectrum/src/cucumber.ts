@@ -3,6 +3,7 @@ import type { Readable } from 'node:stream';
 
 import { currentScope } from './context.ts';
 import { callerFrame } from './errors.ts';
+import type { ReportedError } from './errors.ts';
 
 export const Status = {
   UNKNOWN: 'UNKNOWN', PASSED: 'PASSED', SKIPPED: 'SKIPPED', PENDING: 'PENDING', UNDEFINED: 'UNDEFINED', AMBIGUOUS: 'AMBIGUOUS', FAILED: 'FAILED'
@@ -179,6 +180,10 @@ export class Library {
   readonly files = new Map<string, Promise<unknown>>();
   /** Settles once every scenario of the slot can run. */
   ready?: Promise<void>;
+  /** What was printed and what went wrong meanwhile, until a scenario takes it over. */
+  prepared?: { output: string; errors: ReportedError[] };
+  /** Whether a scenario has told how preparing the slot ended. */
+  told = false;
   /** `BeforeAll` and `AfterAll` hooks that ran, until formatters are told. */
   readonly runHooks: RunHookRecord[] = [];
 

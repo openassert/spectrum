@@ -374,6 +374,37 @@ test('a failed BeforeAll hook fails scenarios, and a failed AfterAll hook the ru
   assert.match(broken.output, /The step definitions could not be loaded\n\s+cannot load[^]*features\/more\.ts:1/);
 });
 
+test('scenarios go to the slots that are ready, and all slots are cleaned up', async t => {
+  const feature = `Feature: F\n${['a', 'b', 'c'].map(name => `  Scenario: ${name}\n    Given a step`).join('\n')}`;
+  const start = (prepare, config = {}) => {
+    const root = project(t, {
+      'features/a.feature': feature,
+      'features/steps.ts': `${imports}
+        const slot = process.env.CUCUMBER_WORKER_ID;
+        BeforeAll(async () => { ${prepare} log('ready ' + slot); });
+        AfterAll(() => log('closed ' + slot));
+        Given('a step', async () => { await sleep(20); log('step ' + slot); });`
+    }, { concurrency: 2, ...config, ...cucumber });
+    return run(root).then(result => ({ ...result, log: logOf(root) }));
+  };
+  const [late, unused, printed, stray] = await Promise.all([
+    start(`console.log('prepares ' + slot); if (slot === '0') await sleep(700);`),
+    start(`if (slot === '0') { await sleep(300); throw new Error('no browser'); }`),
+    start(`console.log('prepares ' + slot); if (slot === '1') await sleep(700); throw new Error('no database');`),
+    start(`setTimeout(() => { throw new Error('connection lost'); }, 20); await sleep(4000);`, { concurrency: 1 })
+  ]);
+  assert.equal(late.code, 0, late.output);
+  assert.deepEqual(late.log, ['ready 1', 'step 1', 'step 1', 'step 1', 'closed 1', 'ready 0', 'closed 0']);
+  assert.deepEqual([unused.code, unused.report.totals.passed], [1, 3], unused.output);
+  assert.match(unused.output, /BeforeAll hook \(features\/steps\.ts:\d+:\d+\)\n\s+no browser/, 'nobody else would tell');
+  assert.equal(printed.report.totals.failed, 3, printed.output);
+  assert.match(printed.test('a').attempts[0].output, /^prepares \d\n$/, 'the output belongs to the first scenario');
+  assert.match(printed.test('a').attempts[0].errors[0].message, /no database/);
+  assert.equal(stray.report.totals.failed, 3, stray.output);
+  assert.match(stray.test('a').attempts[0].errors[0].message, /BeforeAll hook .*\nconnection lost/);
+  assert.ok(stray.report.stats.totalMs < 3000, 'the hook ends with its error');
+});
+
 test('files listed under `require` get what packages offer to `require`', async t => {
   const step = kind => `import { Given, Then } from '@cucumber/cucumber';
     import assert from 'node:assert';
