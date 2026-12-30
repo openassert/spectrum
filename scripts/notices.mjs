@@ -69,6 +69,7 @@ export function notices(platform) {
   for (const crate of linkedCrates(target)) {
     licenseFiles(crate).forEach(file => add(`${crate.name} ${crate.version} (${crate.license})`, file));
   }
+  add('Gherkin keywords from https://github.com/cucumber/gherkin (MIT)', stored('cucumber-gherkin'));
   if (target.endsWith('musl')) {
     add('musl libc (MIT)', stored('musl'));
   }

@@ -161,6 +161,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         || std::fs::write(&maps, serde_json::to_vec(&sources)?),
     );
     written.and(maps_written).context("Cannot write the manifest")?;
+    drop(graph);
 
     let interrupts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&interrupts);

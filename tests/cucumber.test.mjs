@@ -299,3 +299,56 @@ test('projects with CommonJS modules work, and packages can bring hooks', async 
   assert.equal(code, 0, output);
   assert.equal(report.totals.passed, 20);
 });
+
+test('lost processes, late data and reporters work with features', async t => {
+  const root = project(t, {
+    'setup.ts': `export default (config: any) => { process.env.READY = 'yes'; config.defer('features/late.feature', new Promise(resolve => setTimeout(resolve, 100))); };`,
+    'reporter.ts': `import { appendFileSync } from 'node:fs';
+      export default class { onBegin(_: any, suite: any) { appendFileSync('seen', suite.allTests().length + '\\n'); }
+        onTestEnd(test: any, result: any) { appendFileSync('seen', [test.title, result.status, result.steps.map((step: any) => step.title)].join(' | ') + '\\n'); } }`,
+    'features/a.feature': `Feature: A
+  Scenario: crashes
+    Given the process dies
+  Scenario Outline: neighbour <n>
+    Given it takes a moment
+    Examples:
+      | n |
+      | 1 |
+      | 2 |
+      | 3 |`,
+    'features/late.feature': `Feature: Late\n  Scenario: waited\n    Given it takes a moment`,
+    'features/steps.ts': `${imports}
+      import { setParallelCanAssign } from '@cucumber/cucumber';
+      setParallelCanAssign(() => true);
+      Before({ name: 'environment' }, () => assert.equal(process.env.READY, 'yes'));
+      Given('the process dies', async () => { await sleep(50); process.kill(process.pid, 'SIGKILL'); });
+      Given('it takes a moment', () => sleep(150));`
+  }, { concurrency: 4, globalSetup: 'setup.ts', reporter: ['./reporter.ts'], ...cucumber });
+  const { code, output, outcome, test: find } = await run(root);
+  assert.equal(code, 1);
+  assert.deepEqual(outcome, {
+    'A › crashes': 'failed', 'A › neighbour 1': 'passed', 'A › neighbour 2': 'passed', 'A › neighbour 3': 'passed', 'Late › waited': 'passed'
+  }, output);
+  assert.match(find('crashes').attempts.at(-1).errors[0].message, /This test was running each time a process was lost/);
+  const [count, ...ends] = readFileSync(join(root, 'seen'), 'utf8').trim().split('\n');
+  assert.equal(count, '5');
+  assert.ok(ends.includes('waited | passed | Before hook "environment",Given it takes a moment'), ends.join('\n'));
+});
+
+test('a failed BeforeAll hook fails scenarios, and a failed AfterAll hook the run', async t => {
+  const files = hook => ({
+    'features/a.feature': 'Feature: F\n  Scenario: s\n    Given nothing',
+    'features/steps.ts': `${imports}\n${hook}(() => { throw new Error('no database'); });\nGiven('nothing', () => {});`
+  });
+  const [before, after, broken] = await Promise.all([
+    run(project(t, files('BeforeAll'), cucumber)),
+    run(project(t, files('AfterAll'), cucumber)),
+    run(project(t, { ...files('Before'), 'features/more.ts': `throw new Error('cannot load');` }, cucumber))
+  ]);
+  assert.deepEqual([before.code, before.outcome], [1, { 'F › s': 'failed' }], before.output);
+  assert.match(before.output, /BeforeAll hook \(features\/steps\.ts:7:\d+\)\n\s+no database/);
+  assert.deepEqual([after.code, after.outcome], [1, { 'F › s': 'passed' }], after.output);
+  assert.match(after.output, /AfterAll hook \(features\/steps\.ts:7:\d+\)\n\s+no database/);
+  assert.equal(broken.code, 1);
+  assert.match(broken.output, /The step definitions could not be loaded\n\s+cannot load[^]*features\/more\.ts:1/);
+});
