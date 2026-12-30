@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::{
     compile::{Compiler, Module, PACKAGE},
     config::{Cli, Config},
+    cucumber::{self, Suite},
     discover,
     global::{Environment, GlobalHooks},
     hosts::{Event, Hosts, Role},
@@ -67,6 +68,11 @@ struct Runner<'a> {
     reporters: Option<Reporters>,
     /// Files that are being loaded while tests already run.
     loading: usize,
+    /// Only for Cucumber features.
+    suite: Option<Suite>,
+    root: PathBuf,
+    /// A test failed for good, and that is enough.
+    stopped: bool,
     started: Instant,
 }
 
@@ -74,7 +80,11 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let started = Instant::now();
     let started_at = SystemTime::now();
     let (root, mut config) = Config::load(cli)?;
-    let files = discover::spec_files(&config, &cli.filters)?;
+    let (files, imports) = if config.cucumber.is_some() {
+        cucumber::files(&root, &config, &cli.filters)?
+    } else {
+        (discover::spec_files(&config, &cli.filters)?, vec![])
+    };
     if files.is_empty() {
         bail!("No spec files found in {}", config.test_dir.display());
     }
@@ -101,7 +111,13 @@ pub fn run(cli: &Cli) -> Result<i32> {
         .cloned()
         .collect();
     let included = discover::find(&root, &config.include)?;
-    let graph = compiler.graph(&[files.as_slice(), &global_files, &included, &config.preload, &reporter_files].concat());
+    let entries = if config.cucumber.is_some() { &imports } else { &files };
+    let entries = [entries.as_slice(), &global_files, &included, &config.preload, &reporter_files].concat();
+    let (graph, suite) = rayon::join(
+        || compiler.graph(&entries),
+        || config.cucumber.is_some().then(|| Suite::load(&root, &config, &files, &imports, &cli.filters)).transpose(),
+    );
+    let suite = suite?;
     if !graph.errors.is_empty() {
         for error in &graph.errors {
             eprintln!("{error}\n");
@@ -178,8 +194,8 @@ pub fn run(cli: &Cli) -> Result<i32> {
         scheduler,
         reporter,
         stats: Stats {
-            files: files.len(),
-            processes: config.process_count(files.len()),
+            files: suite.as_ref().map_or(files.len(), Suite::files),
+            processes: config.process_count(suite.as_ref().map_or(files.len(), Suite::selected)),
             concurrency: config.concurrency,
             compile_ms,
             setup_ms: if global.is_some() { setup_ms } else { 0 },
@@ -197,6 +213,9 @@ pub fn run(cli: &Cli) -> Result<i32> {
         only: false,
         reporters,
         loading: 0,
+        suite,
+        root: root.clone(),
+        stopped: false,
         started,
     };
     if cli.list {
@@ -204,7 +223,10 @@ pub fn run(cli: &Cli) -> Result<i32> {
         for test in &runner.tests {
             println!("{}", test.name);
         }
-        println!("{} tests in {} files", runner.tests.len(), runner.paths.len());
+        println!("{} tests in {} files", runner.tests.len(), runner.stats.files);
+        if let Some(suite) = runner.suite.as_ref().filter(|_| runner.errors.is_empty()) {
+            runner.errors.extend(suite.problems(&root));
+        }
         for error in &runner.errors {
             runner.reporter.error(error);
         }
@@ -270,8 +292,62 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// Loads all step definitions, and finds those that the scenarios need.
+    fn collect_scenarios(&mut self) -> Result<()> {
+        self.start_hosts()?;
+        // All processes load them, so that each is warm when its first scenario arrives. The first answer is enough.
+        let support = loop {
+            if self.interrupts.load(Ordering::SeqCst) > 0 {
+                self.interrupted = true;
+                return Ok(());
+            }
+            let suite = self.suite.as_ref().expect("only called for features");
+            match self.events.recv_timeout(TICK) {
+                Ok(Event::Connected { host, epoch, stream }) if self.hosts.is_current(host, epoch) => {
+                    self.hosts.connected(host, stream);
+                    self.scheduler.host_ready(host);
+                    self.hosts.send(host, &Command::Support { files: suite.imports() });
+                }
+                Ok(Event::Message { host, message, .. }) => {
+                    self.hosts.seen(host);
+                    match message {
+                        Message::Support { support: Some(support), .. } => break support,
+                        Message::Support { error, .. } => {
+                            let mut error = error.unwrap_or_default();
+                            error.message = format!("The step definitions could not be loaded\n{}", error.message);
+                            self.add_error(error);
+                            return Ok(());
+                        }
+                        Message::Stray { error } => self.add_error(error),
+                        _ => {}
+                    }
+                }
+                Ok(Event::Gone { host, epoch }) if self.hosts.is_current(host, epoch) => {
+                    let status = self.hosts.reap(host);
+                    bail!("A Node process stopped while loading step definitions ({status})\n{}", self.hosts.output(host));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("Lost all Node processes"),
+            }
+            if let Some(host) = (0..self.hosts.len()).find(|&host| self.hosts.silent_for(host) > Duration::from_millis(self.config.hang_timeout)) {
+                bail!("A Node process stopped responding while loading step definitions\n{}", self.hosts.output(host));
+            }
+        };
+        let suite = self.suite.as_mut().expect("only called for features");
+        suite.connect(&self.root, support)?;
+        let immediate = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file));
+        let cases: Vec<_> = immediate.map(|file| Ok((file, suite.cases(file, self.config)?))).collect::<Result<_>>()?;
+        for (file, cases) in cases {
+            self.add_tests(file, cases);
+        }
+        Ok(())
+    }
+
     /// Loads every spec file once.
     fn collect(&mut self) -> Result<()> {
+        if self.suite.is_some() {
+            return self.collect_scenarios();
+        }
         self.start_hosts()?;
         let hosts = self.hosts.len();
         let immediate: Vec<usize> = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file)).collect();
@@ -349,7 +425,7 @@ impl Runner<'_> {
 
         while !self.scheduler.is_idle() || !self.deferred.is_empty() {
             self.interrupt();
-            self.release_deferred();
+            self.release_deferred(history)?;
             self.announce_tests();
             while let Some(next) = self.scheduler.next() {
                 if self.stats.first_test_ms == 0 {
@@ -360,7 +436,11 @@ impl Runner<'_> {
                 }
                 let (run, file, slot) = (next.run, next.unit.file, next.slot);
                 let path = &self.paths[file];
-                let command = if next.unit.tests.is_empty() {
+                let command = if let Some(suite) = &self.suite {
+                    let (ordinal, retry) = (next.unit.tests[0], next.unit.retry);
+                    let retries = self.retries(self.index[&(file, ordinal)]);
+                    Command::Scenario { run, ordinal, slot, retry, scenario: suite.scenario(file, ordinal, retries) }
+                } else if next.unit.tests.is_empty() {
                     Command::Load { run: Some(run), file, path, slot }
                 } else {
                     let Unit { tests, retry, serial, .. } = &next.unit;
@@ -387,8 +467,8 @@ impl Runner<'_> {
     }
 
     /// Loads files whose data has arrived. Loading is work for a free slot, like a test.
-    fn release_deferred(&mut self) {
-        let Some(global) = self.global.as_mut().filter(|_| !self.deferred.is_empty()) else { return };
+    fn release_deferred(&mut self, history: &History) -> Result<()> {
+        let Some(global) = self.global.as_mut().filter(|_| !self.deferred.is_empty()) else { return Ok(()) };
         let pending: Vec<usize> = self.deferred.values().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
         for (id, error) in global.ready(&pending) {
             let files: Vec<usize> = self.deferred.iter().filter(|(_, needs)| needs.contains(&id)).map(|(&file, _)| file).collect();
@@ -402,6 +482,11 @@ impl Runner<'_> {
                 needs.remove(&id);
                 if needs.is_empty() {
                     self.deferred.remove(&file);
+                    if let Some(suite) = &self.suite {
+                        let cases = suite.cases(file, self.config)?;
+                        self.add_late_tests(file, cases, history)?;
+                        continue;
+                    }
                     self.loading += 1;
                     self.scheduler.enqueue(vec![Unit {
                         file,
@@ -415,6 +500,14 @@ impl Runner<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn add_late_tests(&mut self, file: usize, cases: Vec<TestCase>, history: &History) -> Result<()> {
+        let from = self.tests.len();
+        self.add_tests(file, cases);
+        self.reporter.add(self.tests.len() - from);
+        if self.is_ending() { Ok(()) } else { self.enqueue_tests(from, history) }
     }
 
     fn add_error(&mut self, error: TestError) {
@@ -531,12 +624,7 @@ impl Runner<'_> {
                     if let Some(error) = error {
                         self.not_loaded(&[file], error);
                     }
-                    let from = self.tests.len();
-                    self.add_tests(file, tests);
-                    self.reporter.add(self.tests.len() - from);
-                    if !self.interrupted {
-                        self.enqueue_tests(from, history)?;
-                    }
+                    self.add_late_tests(file, tests, history)?;
                 } else {
                     self.message(message);
                 }
@@ -578,7 +666,7 @@ impl Runner<'_> {
                 self.add_error(error);
             }
             Message::Bye { stats } => self.stats.add_host(&stats),
-            Message::Hello { .. } | Message::Loaded { .. } | Message::Ping => {}
+            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Ping => {}
             Message::Finished { .. } | Message::Ready { .. } => {}
         }
     }
@@ -595,7 +683,11 @@ impl Runner<'_> {
                 attachment.remove("body");
             }
         }
-        let retrying = !attempt.ok && retry < self.retries(index) && !self.interrupted;
+        let retrying = !attempt.ok && retry < self.retries(index) && !self.is_ending();
+        if self.config.fail_fast && !attempt.ok && !retrying && !self.stopped {
+            self.stopped = true;
+            self.skip_the_rest();
+        }
         let test = &mut self.tests[index];
         test.attempts.push(attempt);
         let test = &self.tests[index];
@@ -617,7 +709,7 @@ impl Runner<'_> {
                     && self.tests[index].attempts.last().is_some_and(|attempt| !attempt.ok)
             })
             .collect();
-        if failed.is_empty() || self.interrupted {
+        if failed.is_empty() || self.is_ending() {
             return;
         }
         if !unit.serial {
@@ -645,7 +737,7 @@ impl Runner<'_> {
         let units = self.scheduler.host_lost(host);
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         let quarantine = units.iter().filter(|(_, unit)| unit.lane == Lane::Shared).count().min(cores);
-        while self.scheduler.hosts_in(Lane::Quarantine) < quarantine && !self.interrupted {
+        while self.scheduler.hosts_in(Lane::Quarantine) < quarantine && !self.is_ending() {
             self.add_single_host(Lane::Quarantine)?;
         }
         self.reporter.notice(&format!("Replacing a Node process: {reason}. {} running test{} will run again alone.", units.len(), if units.len() == 1 { "" } else { "s" }));
@@ -657,7 +749,7 @@ impl Runner<'_> {
                     let message = format!("Its process was lost: {reason}\n{output}");
                     self.loading = self.loading.saturating_sub(1);
                     self.not_loaded(&[unit.file], TestError::new(message));
-                } else if !self.interrupted {
+                } else if !self.is_ending() {
                     unit.lane = Lane::Quarantine;
                     self.scheduler.requeue(unit);
                 }
@@ -694,7 +786,7 @@ impl Runner<'_> {
             } else if !unit.serial {
                 unit.tests.retain(|ordinal| !reported.contains(ordinal));
             }
-            if !self.interrupted {
+            if !self.is_ending() {
                 if unit.lane == Lane::Shared {
                     unit.lane = Lane::Quarantine;
                 }
@@ -720,9 +812,7 @@ impl Runner<'_> {
         let count = self.interrupts.load(Ordering::SeqCst);
         if count > 0 && !self.interrupted {
             self.interrupted = true;
-            self.scheduler.clear_queue();
-            self.deferred.clear();
-            self.loading = 0;
+            self.skip_the_rest();
             self.reporter.notice("Stopping. Running tests may finish and clean up. Press Ctrl-C again to stop now.");
         }
         if count > 1 {
@@ -731,6 +821,17 @@ impl Runner<'_> {
             }
             std::process::exit(130);
         }
+    }
+
+    /// Only what runs already may finish.
+    fn is_ending(&self) -> bool {
+        self.interrupted || self.stopped
+    }
+
+    fn skip_the_rest(&mut self) {
+        self.scheduler.clear_queue();
+        self.deferred.clear();
+        self.loading = 0;
     }
 
     /// Lets processes tear down worker fixtures and report what they used.

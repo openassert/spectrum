@@ -53,7 +53,7 @@ pub struct Compiler<'c> {
     alias: &'c BTreeMap<String, String>,
     shared: GlobSet,
     root: &'c Path,
-    runtime_entry: PathBuf,
+    runtime: PathBuf,
 }
 
 enum Compiled {
@@ -82,7 +82,7 @@ impl<'c> Compiler<'c> {
             alias,
             shared,
             root,
-            runtime_entry: runtime.join("index.js"),
+            runtime: runtime.to_path_buf(),
         }
     }
 
@@ -114,7 +114,7 @@ impl<'c> Compiler<'c> {
     }
 
     fn compile(&self, path: &Path) -> Result<Compiled> {
-        if in_node_modules(path) || *path == self.runtime_entry {
+        if in_node_modules(path) || path.starts_with(&self.runtime) {
             return Ok(Compiled::External);
         }
         let relative = path.strip_prefix(self.root).unwrap_or(path);
@@ -209,8 +209,10 @@ impl<'c> Compiler<'c> {
 
     fn resolve(&self, from: &Path, specifier: &str) -> Option<PathBuf> {
         let specifier = self.alias.get(specifier).map_or(specifier, String::as_str);
-        if specifier == PACKAGE {
-            return Some(self.runtime_entry.clone());
+        match specifier.strip_prefix(PACKAGE) {
+            Some("") => return Some(self.runtime.join("index.js")),
+            Some("/cucumber") => return Some(self.runtime.join("cucumber.js")),
+            _ => {}
         }
         if specifier.starts_with("node:") || specifier.starts_with("data:") {
             return None;

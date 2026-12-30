@@ -13,7 +13,7 @@ use serde_json::Value;
 #[derive(Parser, Debug, Default)]
 #[command(name = "spectrum", version, about = "A fast, concurrent API test runner")]
 pub struct Cli {
-    /// Only run spec files whose path contains one of these strings
+    /// Only run files whose path contains one of these strings. Scenarios can be named by line, as in `a.feature:12`
     pub filters: Vec<String>,
     /// Project root
     #[arg(long, default_value = ".")]
@@ -27,6 +27,9 @@ pub struct Cli {
     /// Skip tests matching this JavaScript regular expression
     #[arg(short = 'G', long)]
     pub grep_invert: Option<String>,
+    /// Only run scenarios that fit this tag expression, instead of the one from the config
+    #[arg(short, long, value_name = "EXPRESSION")]
+    pub tags: Option<String>,
     /// How many tests may run at once, over all processes
     #[arg(short = 'j', long)]
     pub concurrency: Option<usize>,
@@ -36,6 +39,9 @@ pub struct Cli {
     /// Retries per failed test
     #[arg(long)]
     pub retries: Option<u32>,
+    /// Start no more tests after the first one that failed for good
+    #[arg(long)]
+    pub fail_fast: bool,
     /// Test timeout in milliseconds
     #[arg(long)]
     pub timeout: Option<u64>,
@@ -76,6 +82,33 @@ pub struct Backoff {
 impl Default for Backoff {
     fn default() -> Self {
         Self { enabled: true, statuses: vec![429, 503], threshold: 3, min: 4 }
+    }
+}
+
+/// Runs Cucumber features instead of spec files. The names are those of Cucumber's own configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Cucumber {
+    /// Patterns for feature files.
+    pub paths: Vec<String>,
+    /// Patterns for modules with step definitions and hooks. They are loaded in this order.
+    pub import: Vec<String>,
+    /// Only run scenarios that fit this tag expression.
+    pub tags: String,
+    /// Only retry scenarios that fit this tag expression.
+    pub retry_tag_filter: String,
+    pub world_parameters: Value,
+}
+
+impl Default for Cucumber {
+    fn default() -> Self {
+        Self {
+            paths: vec!["features/**/*.feature".into()],
+            import: vec!["features/**/*.{ts,mts,js,mjs}".into()],
+            tags: String::new(),
+            retry_tag_filter: String::new(),
+            world_parameters: Value::Object(serde_json::Map::new()),
+        }
     }
 }
 
@@ -126,6 +159,8 @@ pub struct Config {
     pub limits: Vec<Limit>,
     /// Tests matching this expression run alone in a separate process (CPU-heavy work).
     pub exclusive: Option<String>,
+    /// Starts no more tests after the first one that failed for good.
+    pub fail_fast: bool,
     pub backoff: Backoff,
     /// Import specifiers to replace. The value `@openassert/spectrum` means the runner's own API.
     pub alias: BTreeMap<String, String>,
@@ -151,6 +186,7 @@ pub struct Config {
     pub output_dir: PathBuf,
     /// A process that stays silent this long is considered stuck and replaced.
     pub hang_timeout: u64,
+    pub cucumber: Option<Cucumber>,
     /// Node executable. Defaults to the one that started the `spectrum` command.
     pub node: Option<String>,
 }
@@ -171,6 +207,7 @@ impl Default for Config {
             grep_invert: None,
             limits: vec![],
             exclusive: None,
+            fail_fast: false,
             backoff: Backoff::default(),
             alias: BTreeMap::new(),
             include: vec![],
@@ -184,6 +221,7 @@ impl Default for Config {
             version: env!("CARGO_PKG_VERSION"),
             output_dir: "test-results".into(),
             hang_timeout: 60_000,
+            cucumber: None,
             node: None,
         }
     }
@@ -213,6 +251,15 @@ impl Config {
             config.timeout = value;
         }
         config.quiet |= cli.quiet;
+        config.fail_fast |= cli.fail_fast;
+        if let Some(tags) = &cli.tags {
+            let Some(cucumber) = &mut config.cucumber else { bail!("--tags selects scenarios, but the config has no \"cucumber\" part. Use --grep for tests.") };
+            cucumber.tags.clone_from(tags);
+        }
+        if config.cucumber.is_some() {
+            let own = format!("{}/cucumber", crate::compile::PACKAGE);
+            config.alias.entry(crate::cucumber::LIBRARY.into()).or_insert(own);
+        }
         config.processes = cli.processes.or(config.processes);
         config.grep = cli.grep.clone().or(config.grep);
         config.grep_invert = cli.grep_invert.clone().or(config.grep_invert);

@@ -2,6 +2,7 @@
 // of a process apart.
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import type { Library } from './cucumber.ts';
 import type { FixtureStore } from './fixtures.ts';
 import type { Instances } from './modules.ts';
 import type { FileSuite } from './registry.ts';
@@ -29,6 +30,7 @@ export interface Config {
   preload: string[];
   globalSetup: string | null;
   globalTeardown: string | null;
+  cucumber: { worldParameters: Record<string, unknown> } | null;
 }
 
 /** The equivalent of one worker process: own module copies, own globals, own worker fixtures. */
@@ -43,6 +45,12 @@ export interface Slot {
   matchers: Map<string, unknown>;
   workerFixtures: FixtureStore;
   test?: RunningTest;
+  /** Step definitions and hooks, for Cucumber features. */
+  library: Library;
+  /** The World of the scenario that is running. */
+  world?: object;
+  /** What `BeforeAll` and `AfterAll` hooks have as `this`. */
+  runContext?: object;
 }
 
 /** One piece of user code: a test body, a hook or a fixture. Ending it cancels its requests. */
@@ -50,6 +58,8 @@ export class Scope {
   readonly slot: Slot;
   readonly label: string;
   readonly file?: FileSuite;
+  /** Whether a package is being loaded, which happens once for all slots. */
+  package = false;
   readonly requests = new Map<symbol, { label: string; startedAt: number; cancel: (reason: Error) => void }>();
   ended = false;
 
@@ -57,6 +67,12 @@ export class Scope {
     this.slot = slot;
     this.label = label;
     this.file = file;
+  }
+
+  /** What it is waiting for, for messages about timeouts. */
+  pending(): string {
+    const now = performance.now();
+    return [...this.requests.values()].map(({ label, startedAt }) => `\n  waiting ${Math.round(now - startedAt)}ms for ${label}`).join('');
   }
 
   end(): void {
@@ -71,6 +87,17 @@ const storage = new AsyncLocalStorage<Scope>();
 
 export const currentScope = (): Scope | undefined => storage.getStore();
 export const runInScope = <T>(scope: Scope, callback: () => T): T => storage.run(scope, callback);
+
+/** Loads a package, whose state belongs to all slots of the process. */
+export function runPackage<T>(load: () => T): T {
+  const current = currentScope();
+  if (!current) {
+    return load();
+  }
+  const scope = new Scope(current.slot, 'package', current.file);
+  scope.package = true;
+  return runInScope(scope, load);
+}
 
 export function currentTest(caller: string): RunningTest {
   const test = currentScope()?.slot.test;

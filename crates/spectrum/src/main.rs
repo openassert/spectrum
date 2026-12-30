@@ -1,5 +1,6 @@
 mod compile;
 mod config;
+mod cucumber;
 mod discover;
 mod global;
 mod hosts;

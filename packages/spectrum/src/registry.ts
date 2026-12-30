@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 
 import { currentScope, currentTest } from './context.ts';
 import type { Config } from './context.ts';
-import { originalPosition } from './errors.ts';
+import { callerFrame, originalPosition } from './errors.ts';
 import { expect } from './expect.ts';
 import { extendPool } from './fixtures.ts';
 import type { FixtureDefinitions, FixturePool } from './fixtures.ts';
@@ -95,13 +95,8 @@ function callerPlace(file: FileSuite, below: Function): Place {
   if (!file.wantLines) {
     return NOWHERE;
   }
-  const holder: { stack?: string } = {};
-  const limit = Error.stackTraceLimit;
-  Error.stackTraceLimit = 1;
-  Error.captureStackTrace(holder, below);
-  Error.stackTraceLimit = limit;
-  const match = /(file:\/\/[^\s()]+?):(\d+):(\d+)/.exec(holder.stack ?? '');
-  return match ? originalPosition(match[1], Number(match[2]), Number(match[3])) ?? NOWHERE : NOWHERE;
+  const frame = callerFrame(below);
+  return (frame && originalPosition(frame.url, frame.line, frame.column)) ?? NOWHERE;
 }
 
 const list = <T>(value: T | T[] | undefined): T[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);

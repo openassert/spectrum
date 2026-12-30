@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cucumber::{Scenario, Support};
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Command<'a> {
@@ -12,6 +14,10 @@ pub enum Command<'a> {
     Load { run: Option<u64>, file: usize, path: &'a str, slot: usize },
     /// Run tests of one file, in order, on one slot.
     Run { run: u64, file: usize, path: &'a str, slot: usize, tests: &'a [usize], retry: u32, serial: bool },
+    /// Load all modules with step definitions once and report what they define.
+    Support { files: &'a [String] },
+    /// Run a scenario on one slot.
+    Scenario { run: u64, ordinal: usize, slot: usize, retry: u32, scenario: Scenario<'a> },
     /// Tear down slots and exit.
     Exit,
     /// Run the project's global setup.
@@ -114,6 +120,7 @@ pub struct Deferred {
 pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
     Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
+    Support { support: Option<Support>, error: Option<TestError> },
     /// Only sent when there are reporters.
     Started { run: u64, ordinal: usize, worker: usize, started_at: f64 },
     Result { run: u64, ordinal: usize, attempt: Attempt },

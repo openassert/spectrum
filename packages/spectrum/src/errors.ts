@@ -24,12 +24,13 @@ export class SkipError extends Error {}
 
 let modules = new Map<string, CompiledModule>();
 let root = '';
-let runtime = '';
+let runtime = { url: '', path: '' };
 const maps = new Map<string, SourceMap | null>();
 
 export function configureErrors(options: { modules: Map<string, CompiledModule>; root: string }): void {
   ({ modules, root } = options);
-  runtime = new URL('.', import.meta.url).href;
+  const url = new URL('.', import.meta.url);
+  runtime = { url: url.href, path: fileURLToPath(url) };
 }
 
 /** Parsed on first use only, since most runs have no failures. */
@@ -56,12 +57,23 @@ export function originalPosition(url: string, line: number, column: number): Fra
 
 const FRAME = /(file:\/\/[^\s()]+?):(\d+):(\d+)/;
 
+/** Where compiled code called a function of the runner. */
+export function callerFrame(below: Function): { url: string; line: number; column: number } | undefined {
+  const holder: { stack?: string } = {};
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 1;
+  Error.captureStackTrace(holder, below);
+  Error.stackTraceLimit = limit;
+  const match = FRAME.exec(holder.stack ?? '');
+  return match ? { url: match[1], line: Number(match[2]), column: Number(match[3]) } : undefined;
+}
+
 /** The project's own frames, innermost first. */
 export function projectFrames(stack: string): Frame[] {
   const frames: Frame[] = [];
   for (const line of stack.split('\n')) {
     const match = FRAME.exec(line);
-    if (match && !match[1].startsWith(runtime)) {
+    if (match && !match[1].startsWith(runtime.url)) {
       const frame = originalPosition(match[1], Number(match[2]), Number(match[3]));
       if (frame) {
         frames.push(frame);
@@ -71,7 +83,7 @@ export function projectFrames(stack: string): Frame[] {
   return frames;
 }
 
-const place = ({ path, line, column }: Frame) => `${relative(root, path)}:${line}:${column}`;
+export const place = ({ path, line, column }: Frame): string => `${relative(root, path)}:${line}:${column}`;
 
 function excerpt({ path, line, column }: Frame): string {
   try {
@@ -89,7 +101,7 @@ function excerpt({ path, line, column }: Frame): string {
 
 /** The stack with original positions, without the runner's and Node's own frames. */
 function originalStack(stack: string): string {
-  return stack.split('\n').filter(line => /^\s*at /.test(line) && !/\(?node:/.test(line) && !line.includes(runtime)).map(line => {
+  return stack.split('\n').filter(line => /^\s*at /.test(line) && !/\(?node:/.test(line) && !line.includes(runtime.url) && !line.includes(runtime.path)).map(line => {
     const match = FRAME.exec(line);
     if (!match) {
       return line;

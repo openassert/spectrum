@@ -16,6 +16,7 @@ test('modules behave as in Node, also in cycles', async t => {
     'src/right.ts': `import './waits'; import { left } from './left'; export const right = 'right'; export const both = () => left + right;`,
     'src/this.ts': `export const self = this; export const strict = (function () { return this === undefined; })();`,
     'node_modules/legacy/index.js': `exports.named = 'n'; exports.self = () => this === undefined;`,
+    'node_modules/legacy/folder/index.js': `exports.deep = 'd';`,
     'a.spec.ts': `
       import { test, expect } from '@openassert/spectrum';
       import * as all from './src/all';
@@ -23,6 +24,7 @@ test('modules behave as in Node, also in cycles', async t => {
       import { ready } from './src/waits';
       import { self, strict } from './src/this';
       import legacy, { named } from 'legacy';
+      import { deep } from 'legacy/folder';
       test('cycles', () => {
         expect(Object.keys(all).sort()).toEqual(['Login', 'Page']);
         expect(new all.Page().open().open()).toBeInstanceOf(all.Login);
@@ -31,7 +33,7 @@ test('modules behave as in Node, also in cycles', async t => {
       test('a copy of their own', () => { increase(); expect(count).toBe(1); });
       test('top-level await', () => expect(ready).toBe('yes'));
       test('strict mode', () => expect([self, strict]).toEqual([undefined, true]));
-      test('packages', () => expect([named, legacy.named]).toEqual(['n', 'n']));
+      test('packages', () => expect([named, legacy.named, deep]).toEqual(['n', 'n', 'd']));
       test('a cycle that is imported from both ends at once', async () => {
         const [left, right] = await Promise.all([import('./src/left'), import('./src/right')]);
         expect([left.both(), right.both()]).toEqual(['leftright', 'leftright']);

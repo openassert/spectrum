@@ -1,6 +1,6 @@
 // Entry point of every Node process.
 import { readFileSync } from 'node:fs';
-import { enableCompileCache, registerHooks } from 'node:module';
+import { createRequire, enableCompileCache, registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -16,21 +16,42 @@ for (const [path, module] of Object.entries(manifest.modules)) {
 }
 
 // Packages that extend another runner have to work with this one, just like the project's own code.
-const ownNames = new Set(Object.entries(manifest.config.alias).filter(([, target]) => target === '@openassert/spectrum').map(([name]) => name));
-const ownEntry = new URL('./index.js', import.meta.url).href;
+const own = { '@openassert/spectrum': './index.js', '@openassert/spectrum/cucumber': './cucumber.js' };
+const ownEntries = new Map(Object.entries(manifest.config.alias)
+  .filter(([, target]) => target in own)
+  .map(([name, target]) => [name, new URL(own[target], import.meta.url).href]));
+
+function required(specifier, from) {
+  try {
+    return pathToFileURL(createRequire(from).resolve(specifier)).href;
+  } catch {
+    return undefined;
+  }
+}
 
 const { FROM } = await import('./modules.js');
 registerHooks({
   resolve(specifier, context, next) {
-    let parentURL = context.parentURL;
+    let { parentURL } = context;
     // The project's own modules are not known to Node, so their imports name where they come from.
-    if (specifier.startsWith(FROM)) {
+    const fromProject = specifier.startsWith(FROM);
+    if (fromProject) {
       [specifier, parentURL] = JSON.parse(specifier.slice(FROM.length));
     }
-    if (parentURL !== undefined && ownNames.has(specifier)) {
-      return { url: ownEntry, format: 'module', shortCircuit: true };
+    const url = parentURL === undefined ? undefined : ownEntries.get(specifier);
+    if (url) {
+      return { url, format: 'module', shortCircuit: true };
     }
-    return next(specifier, { ...context, parentURL });
+    try {
+      return next(specifier, { ...context, parentURL });
+    } catch (error) {
+      // TypeScript and bundlers also accept what `require` finds, such as a folder with an index file.
+      const found = fromProject ? required(specifier, parentURL) : undefined;
+      if (found === undefined) {
+        throw error;
+      }
+      return next(found, { ...context, parentURL });
+    }
   }
 });
 

@@ -5,8 +5,9 @@ import { connectToParent } from './connection.ts';
 import type { Connection } from './connection.ts';
 import { isolateChildProcesses } from './child-processes.ts';
 import { longestBlock, startClock } from './clock.ts';
-import { currentScope, isolateEnvironment, isolateGlobals, runInScope, Scope } from './context.ts';
+import { currentScope, isolateEnvironment, isolateGlobals, runInScope, runPackage, Scope } from './context.ts';
 import type { Config, Slot } from './context.ts';
+import { Library } from './cucumber.ts';
 import { configureErrors, reportError } from './errors.ts';
 import { configureExpect } from './expect.ts';
 import { FixtureStore } from './fixtures.ts';
@@ -18,16 +19,19 @@ import { collect, FileSuite } from './registry.ts';
 import { startReporterHost } from './reporter-host.ts';
 import { configureRequests, configureResponseSize, requestCount } from './request.ts';
 import { stopWorkerFixtures, UnitRunner } from './runner.ts';
+import type { Scenario } from './scenario-runner.ts';
 
 interface Manifest { root: string; config: Config; globals: string[] }
 interface Load { t: 'load'; run: number | null; file: number; path: string; slot: number }
 interface Run { t: 'run'; run: number; path: string; slot: number; tests: number[]; retry: number; serial: boolean }
-type Command = Load | Run | { t: 'exit' };
+interface ListSupport { t: 'support'; files: string[] }
+interface RunScenario { t: 'scenario'; run: number; ordinal: number; slot: number; retry: number; scenario: Scenario }
+type Command = Load | Run | ListSupport | RunScenario | { t: 'exit' };
 
 const HEARTBEAT = 500;
 
 export function start(manifest: Manifest, modules: Map<string, CompiledModule>): void {
-  configureModules({ modules });
+  configureModules({ modules, runPackage });
   configureErrors({ modules, root: manifest.root });
   installHelpers();
   configureExpect(manifest.config.expectTimeout);
@@ -42,15 +46,19 @@ export function start(manifest: Manifest, modules: Map<string, CompiledModule>):
 }
 
 /** Everything a new worker process would start without. */
-function freshState(index: number): Omit<Slot, 'index'> {
+function freshState(index: number, config: Config): Omit<Slot, 'index'> {
   return {
     modules: new Map(),
     globals: new Map(),
-    // The names Playwright uses. Suites read them to tell a worker from the process that lists tests.
-    environment: new Map([['TEST_WORKER_INDEX', String(index)], ['TEST_PARALLEL_INDEX', String(index)]]),
+    // The names Playwright and Cucumber use. Suites read them to tell a worker from the process that lists tests.
+    environment: new Map(config.cucumber
+      ? [['CUCUMBER_WORKER_ID', String(index)], ['CUCUMBER_TOTAL_WORKERS', String(config.concurrency)], ['CUCUMBER_PARALLEL', 'true']]
+      : [['TEST_WORKER_INDEX', String(index)], ['TEST_PARALLEL_INDEX', String(index)]]),
     files: new Map(),
     matchers: new Map(),
-    workerFixtures: new FixtureStore()
+    workerFixtures: new FixtureStore(),
+    library: new Library(),
+    world: undefined
   };
 }
 
@@ -66,7 +74,7 @@ class Host {
     this.config = manifest.config;
     this.slots = Array.from({ length: Number(process.env.SPECTRUM_SLOTS) }, (_, position) => {
       const index = Number(process.env.SPECTRUM_FIRST_SLOT) + position;
-      return { index, ...freshState(index) };
+      return { index, ...freshState(index, this.config) };
     });
     isolateGlobals(manifest.globals);
     isolateEnvironment();
@@ -132,6 +140,10 @@ class Host {
       await this.load(command);
     } else if (command.t === 'run') {
       await this.run(command);
+    } else if (command.t === 'support') {
+      await this.listSupport(command);
+    } else if (command.t === 'scenario') {
+      await this.runScenario(command);
     } else {
       await this.exit();
     }
@@ -204,15 +216,49 @@ class Host {
     this.send({ t: 'done', run });
   }
 
+  private async listSupport({ files }: ListSupport): Promise<void> {
+    try {
+      await this.preload();
+      const { describeSupport } = await import('./scenario-runner.ts');
+      // On a slot of its own, since scenarios only load the files they need.
+      const { index } = this.slots[0];
+      this.send({ t: 'support', support: await describeSupport({ index, ...freshState(index, this.config) }, files) });
+    } catch (error) {
+      this.send({ t: 'support', error: reportError(error) });
+    }
+  }
+
+  /** As in Cucumber's workers, a slot keeps its state after a failure, and with it what `BeforeAll` hooks did. */
+  private async runScenario({ run, ordinal, slot: index, retry, scenario }: RunScenario): Promise<void> {
+    const slot = this.slots[index];
+    await this.preload();
+    const { runScenario } = await import('./scenario-runner.ts');
+    if (this.config.reporter.length > 0) {
+      this.send({ t: 'started', run, ordinal, worker: slot.index, startedAt: Date.now() });
+    }
+    const { attempt, usable } = await runScenario(slot, this.config, this.manifest.root, scenario, retry);
+    this.send({ t: 'result', run, ordinal, attempt });
+    if (!usable) {
+      await this.reset(slot);
+    }
+    this.send({ t: 'done', run });
+  }
+
   /** After a failure nothing is known about the state left behind, so the slot starts over. */
   private async reset(slot: Slot): Promise<void> {
     await this.stopFixtures(slot);
-    Object.assign(slot, freshState(slot.index));
+    Object.assign(slot, freshState(slot.index, this.config));
   }
 
   private async stopFixtures(slot: Slot): Promise<void> {
     for (const error of await stopWorkerFixtures(slot, this.config)) {
       this.send({ t: 'stray', error: reportError(error) });
+    }
+    if (slot.library.ready) {
+      const { finishSlot } = await import('./scenario-runner.ts');
+      for (const error of await finishSlot(slot, this.config)) {
+        this.send({ t: 'stray', error });
+      }
     }
   }
 

@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import { project, run } from './support.mjs';
+
+const cucumber = { cucumber: {} };
+const imports = `import { After, AfterAll, AfterStep, Before, BeforeAll, BeforeStep, DataTable, Given, setDefaultTimeout, setWorldConstructor, Status, Then, When, World, world } from '@cucumber/cucumber';
+import assert from 'node:assert/strict';
+import { appendFileSync } from 'node:fs';
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const log = (text: string) => appendFileSync('log', text + '\\n');
+`;
+const logOf = root => (existsSync(join(root, 'log')) ? readFileSync(join(root, 'log'), 'utf8').trim().split('\n') : []);
+
+test('features with every kind of step argument run', async t => {
+  const root = project(t, {
+    'features/basket.feature': `@shop
+Feature: Basket
+  Some words about it
+
+  Background:
+    Given a basket with 2 apples
+
+  Scenario: Table and text
+    When I add:
+      | name | count |
+      | pear | 3     |
+      | plum | 4     |
+    And I write
+      """
+      two
+        lines
+      """
+    Then it holds 9 pieces
+
+  @outline
+  Scenario Outline: Adding <count> of "<name>"
+    When I add <count> "<name>"
+    Then it holds <total> pieces
+
+    Examples:
+      | name | count | total |
+      | fig  | 1     | 3     |
+      | kiwi | 5     | 7     |
+
+  Rule: Colors
+    Background:
+      Given the color dark red
+    Example: Parameter types
+      Then the color is RED
+      * the callback is called`,
+    'features/steps/basket.ts': `${imports}
+      import { defineParameterType } from '@cucumber/cucumber';
+      defineParameterType({ name: 'color', regexp: ['red', /dark (?:red|blue)/], transformer: async text => text.split(' ').at(-1)!.toUpperCase() });
+      setWorldConstructor(class extends World { pieces = 0; color = ''; add(count: number) { this.pieces += count; } });
+      Given('a basket with {int} apple(s)', function (count: number) { this.add(count); });
+      When('I add:', function (table: DataTable) {
+        assert.deepEqual(table.raw()[0], ['name', 'count']);
+        for (const { count } of table.hashes()) this.add(Number(count));
+      });
+      When('I write', (text: string) => assert.equal(text, 'two\\n  lines'));
+      When(/^I add (\\d+) "([^"]*)"$/, async (count: string, name: string) => { await sleep(1); assert.match(name, /fig|kiwi/); world.add(Number(count)); });
+      Then('it holds {int} pieces', function (count: number) { assert.equal(this.pieces, count); });
+      Given('the color {color}', function (color: string) { this.color = color; });
+      Then('the color is {word}', function (color: string) { assert.equal(this.color, color); });
+      Then('the callback is called', (done: () => void) => { setTimeout(done, 5); });`
+  }, cucumber);
+  const { code, outcome, output, report } = await run(root);
+  assert.equal(code, 0, output);
+  assert.deepEqual(outcome, {
+    'Basket › Table and text': 'passed',
+    'Basket › Adding 1 of "fig"': 'passed',
+    'Basket › Adding 5 of "kiwi"': 'passed',
+    'Basket › Colors › Parameter types': 'passed'
+  });
+  assert.deepEqual(report.tests.find(({ titles }) => titles[1].startsWith('Adding 5')).tags, ['@shop', '@outline']);
+});
+
+test('hooks run in order and see the scenario', async t => {
+  const root = project(t, {
+    'features/a.feature': `Feature: F
+  @tagged
+  Scenario: good
+    Given a step
+    Given a step
+  Scenario: bad
+    Given it fails
+    Given a step
+  @skip
+  Scenario: skipped
+    Given it fails`,
+    'features/support/hooks.ts': `${imports}
+      setDefaultTimeout(1000);
+      BeforeAll(function () { log('BeforeAll ' + this.parameters.region); });
+      BeforeAll(() => log('BeforeAll 2'));
+      Before(({ pickle, gherkinDocument }) => log(\`Before \${gherkinDocument.feature.name} \${pickle.name} \${pickle.tags.map(tag => tag.name)}\`));
+      Before('@tagged and not @other', () => log('Before tagged'));
+      Before({ tags: '@skip' }, () => 'skipped');
+      Before(() => log('Before 2'));
+      After(({ result, willBeRetried, error }) => log(\`After \${result!.status} \${willBeRetried} \${error?.message}\`));
+      After({ name: 'first' }, function () { log('After first ' + (this instanceof World)); });
+      BeforeStep(({ pickleStep }) => log('BeforeStep ' + pickleStep.text));
+      AfterStep(({ result }) => { log('AfterStep ' + result!.status); if (result!.status === Status.FAILED) result!.message += '\\nid 42'; });
+      AfterAll(() => log('AfterAll'));
+      AfterAll(() => log('AfterAll 2'));`,
+    'features/steps.ts': `${imports}
+      Given('a step', () => log('step'));
+      Given('it fails', () => { throw new Error('broken'); });`
+  }, { concurrency: 1, cucumber: { worldParameters: { region: 'eu' } } });
+  const { code, outcome, output, test: find } = await run(root);
+  assert.equal(code, 1);
+  assert.deepEqual(outcome, { 'F › good': 'passed', 'F › bad': 'failed', 'F › skipped': 'skipped' }, output);
+  assert.deepEqual(logOf(root), [
+    'BeforeAll eu', 'BeforeAll 2',
+    'Before F good @tagged', 'Before tagged', 'Before 2',
+    'BeforeStep a step', 'step', 'AfterStep PASSED', 'BeforeStep a step', 'step', 'AfterStep PASSED',
+    'After first true', 'After PASSED false undefined',
+    'Before F bad ', 'Before 2', 'BeforeStep it fails', 'AfterStep FAILED', 'After first true', 'After FAILED false broken',
+    'Before F skipped @skip', 'After first true', 'After SKIPPED false undefined',
+    'AfterAll 2', 'AfterAll'
+  ]);
+  const [error] = find('bad').attempts[0].errors;
+  assert.equal(error.message, 'Given it fails (features/a.feature:7)\nError: broken\nid 42');
+  assert.match(error.location, /^features\/steps\.ts:8:/);
+});
+
+test('concurrent scenarios share nothing', async t => {
+  const scenarios = Array.from({ length: 200 }, (_, index) => `  Scenario: number ${index}\n    Given I am ${index}\n    Then I am still ${index}`);
+  const root = project(t, {
+    'features/many.feature': `Feature: Many\n${scenarios.join('\n')}`,
+    'src/state.ts': `export const state = { seen: [] as number[] };`,
+    'features/steps.ts': `${imports}
+      import { state } from '../src/state';
+      declare global { var current: number; }
+      Before(() => { state.seen = []; });
+      Given('I am {int}', async function (own: number) { state.seen.push(own); global.current = own; process.env.OWN = String(own); this.own = own; await sleep(Math.random() * 20); });
+      Then('I am still {int}', function (own: number) { assert.deepEqual([state.seen, global.current, process.env.OWN, this.own], [[own], own, String(own), own]); });`
+  }, { concurrency: 50, processes: 2, ...cucumber });
+  const { code, output, report } = await run(root);
+  assert.equal(code, 0, output);
+  assert.equal(report.totals.passed, 200);
+  assert.equal(report.stats.peakConcurrency, 50);
+});
+
+test('problems with steps are explained', async t => {
+  const root = project(t, {
+    'features/a.feature': `Feature: F
+  Scenario: undefined
+    Given I have 3 "red" cars:
+      | a |
+  Scenario: ambiguous
+    When I open the door
+  Scenario: slow
+    Given it hangs
+  Scenario: stray
+    Given it throws later
+  Scenario: arguments
+    Given 1 argument
+  Scenario: pending
+    Given it is pending
+  Scenario: soft
+    Given it checks softly
+  Scenario: healthy
+    Given nothing`,
+    'features/steps.ts': `${imports}
+      import { expect } from '@openassert/spectrum';
+      When('I open the {word}', () => {});
+      When(/^I open the door$/, () => {});
+      Given('it hangs', { timeout: 50 }, () => new Promise(() => {}));
+      Given('it throws later', async () => { setTimeout(() => { throw new Error('from a timer'); }, 5); await sleep(3000); });
+      Given('{int} argument', () => {});
+      Given('it is pending', () => 'pending');
+      Given('it checks softly', () => { expect.soft(1).toBe(2); });
+      Given('nothing', () => sleep(100));`
+  }, cucumber);
+  const { code, outcome, output, test: find, report } = await run(root);
+  assert.equal(code, 1);
+  assert.deepEqual([outcome['F › healthy'], report.totals.failed], ['passed', 7], output);
+  const errors = title => find(title).attempts[0].errors.map(({ message }) => message);
+  assert.deepEqual(errors('undefined'), ['Given I have 3 "red" cars: (features/a.feature:3)\nThis step has no definition. It could start with:\n\n'
+    + `Given('I have {int} {string} cars:', async function (int, string, table) {\n});`]);
+  assert.match(errors('ambiguous')[0], /More than one definition matches this step:\n {2}I open the \{word\} \(features\/steps\.ts:8:11\)\n {2}\/\^I open the door\$\/ \(features\/steps\.ts:9:11\)/);
+  assert.match(errors('slow')[0], /function timed out, ensure the promise resolves within 50 milliseconds/);
+  assert.equal(find('slow').attempts[0].status, 'timedOut');
+  assert.match(errors('stray')[0], /Given it throws later .*\n.*from a timer/);
+  assert.ok(find('stray').attempts[0].duration < 1000, 'a stray error ends the step');
+  assert.match(errors('arguments')[0], /The function has 0 parameters, but it gets 1 from the step/);
+  assert.match(errors('pending')[0], /This step is pending/);
+  assert.equal(errors('soft').length, 1);
+  assert.match(errors('soft')[0], /^Given it checks softly .*\n[^]*Expected: 2/);
+
+  const listed = await run(root, ['--list']);
+  assert.equal(listed.code, 1);
+  assert.match(listed.output, /8 tests in 1 files/);
+  assert.match(listed.output, /features\/a\.feature:3: `Given I have 3 "red" cars:` has no definition/);
+  assert.match(listed.output, /features\/a\.feature:6: `When I open the door` matches more than one definition/);
+});

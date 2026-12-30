@@ -29,7 +29,7 @@ export interface Attempt {
 
 const OUTPUT_LIMIT = 256 * 1024;
 
-class TimeoutError extends Error {
+export class TimeoutError extends Error {
   override name = 'TimeoutError';
 }
 
@@ -56,13 +56,7 @@ class Budget {
   }
 
   private describe(): string {
-    if (!this.current) {
-      return '';
-    }
-    const now = performance.now();
-    const requests = [...this.current.requests.values()]
-      .map(({ label, startedAt }) => `\n  waiting ${Math.round(now - startedAt)}ms for ${label}`);
-    return ` in the ${this.current.label}${requests.join('')}`;
+    return this.current ? ` in the ${this.current.label}${this.current.pending()}` : '';
   }
 
   async run<T>(callback: () => Promise<T>): Promise<T> {
@@ -127,20 +121,53 @@ export class RunningTest {
     this.info.errors.push(reportError(error));
   }
 
-  async step<T>(title: string, body: () => T | Promise<T>): Promise<T> {
+  /** The report about a test that has its final status. */
+  finish(ok: boolean, startedAt: number, duration: number, config: Config): Attempt {
+    const { info } = this;
+    const saved = ok ? [] : info.saveAttachments();
+    const reported = config.reporter.length > 0;
+    return {
+      status: info.status!,
+      ok,
+      startedAt,
+      duration,
+      errors: info.errors,
+      output: this.output,
+      steps: this.steps,
+      annotations: info.annotations,
+      attachments: info.attachments.map(({ name, contentType, body }, index) => ({
+        name, contentType, path: saved[index]?.path, body: reported ? body.toString('base64') : undefined
+      })),
+      expectedStatus: info.expectedStatus
+    };
+  }
+
+  /** Opens a step and returns how to close it. */
+  begin(title: string): (error?: unknown) => void {
     const step: Step = { title, startedAt: Date.now(), duration: 0, steps: [] };
     const siblings = this.openSteps.at(-1)?.steps ?? this.steps;
     siblings.push(step);
     this.openSteps.push(step);
     const startedAt = performance.now();
-    try {
-      return await body();
-    } catch (error) {
-      step.error = error instanceof Error ? `${error.name}: ${error.message}`.split('\n')[0] : String(error);
-      throw error;
-    } finally {
+    return (...failure) => {
+      if (failure.length > 0) {
+        const [error] = failure;
+        step.error = error instanceof Error ? `${error.name}: ${error.message}`.split('\n')[0] : String(error);
+      }
       step.duration = Math.round(performance.now() - startedAt);
       this.openSteps = this.openSteps.filter(open => open !== step);
+    };
+  }
+
+  async step<T>(title: string, body: () => T | Promise<T>): Promise<T> {
+    const end = this.begin(title);
+    try {
+      const result = await body();
+      end();
+      return result;
+    } catch (error) {
+      end(error);
+      throw error;
     }
   }
 }
@@ -268,24 +295,8 @@ export class UnitRunner {
     if (!ok && info.errors.length === 0) {
       running.fail(new Error('This test was expected to fail, but it passed'));
     }
-    const saved = ok ? [] : info.saveAttachments();
-    const reported = config.reporter.length > 0;
-    const attempt: Attempt = {
-      status,
-      ok,
-      startedAt: startDate,
-      duration: performance.now() - startedAt,
-      errors: info.errors,
-      output: running.output,
-      steps: running.steps,
-      annotations: info.annotations,
-      attachments: info.attachments.map(({ name, contentType, body }, index) => ({
-        name, contentType, path: saved[index]?.path, body: reported ? body.toString('base64') : undefined
-      })),
-      expectedStatus: info.expectedStatus
-    };
     slot.test = undefined;
-    return attempt;
+    return running.finish(ok, startDate, performance.now() - startedAt, config);
   }
 
   private async call(
