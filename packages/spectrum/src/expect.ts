@@ -100,14 +100,15 @@ function matchers(received: unknown, settings: Settings, negated = false): any {
         return matchers(received, settings, !negated);
       }
       if (name === 'toPass') {
-        return (options: PollSettings = {}) => retry(received as () => unknown, { ...settings, ...options });
+        // As in Playwright, a timeout for all assertions is not meant for this one.
+        return (options: PollSettings = {}) => retry(received as () => unknown, { ...settings, timeout: undefined, ...options });
       }
       const matcher = custom(name);
       if (matcher) {
         return (...args: unknown[]) => settle(() => callCustom(matcher, received, args, negated), settings);
       }
       if (isOfBrowser(received) && !(name in target)) {
-        const assertion = expectOfBrowser(received);
+        const assertion = expectOfBrowser(received, settings.timeout);
         return (...args: unknown[]) => settle(() => (negated ? assertion.not : assertion)[name](...args), settings);
       }
       const value = target[name];

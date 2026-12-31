@@ -1,13 +1,11 @@
 //! Forwards the run to the project's reporters, which live in a Node process of their own.
 
 use std::{
-    io::Write,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cucumber::Overview,
-    hosts::{Event, Hosts},
+    hosts::{Event, Hosts, abort, write_messages},
     protocol::{Attempt, Message, TestError},
     report::{Reporter, Test},
 };
@@ -135,15 +133,9 @@ impl Reporters {
         let mut announced = false;
         while !self.stopped {
             match self.events.recv_timeout(TICK) {
-                Ok(Event::Connected { mut stream, .. }) => {
+                Ok(Event::Connected { stream, .. }) => {
                     if let Some(unsent) = self.unsent.take() {
-                        thread::spawn(move || {
-                            for line in unsent {
-                                if stream.write_all(&line).is_err() {
-                                    return;
-                                }
-                            }
-                        });
+                        write_messages(stream, unsent);
                     }
                 }
                 Ok(Event::Message { message: Message::Finished { errors, status, to, .. }, .. }) => {
@@ -162,8 +154,7 @@ impl Reporters {
                 reporter.notice("Stopping. Reporters may finish first. Press Ctrl-C again to stop now.");
             }
             if interrupts > interrupts_before.max(1) {
-                self.hosts.stop();
-                std::process::exit(130);
+                abort();
             }
         }
         let message = format!("The reporters could not {what}\nTheir process stopped ({})", self.hosts.reap(HOST));

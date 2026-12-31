@@ -45,7 +45,7 @@ export function isOfBrowser(value: unknown): boolean {
   return ['Locator', 'Page'].includes(_apiName ?? _type ?? '') && typeof (value as { evaluate?: unknown }).evaluate === 'function';
 }
 
-export const expectOfBrowser = (received: unknown): any => playwright().expect.configure({ timeout: expectTimeout })(received);
+export const expectOfBrowser = (received: unknown, timeout = expectTimeout): any => playwright().expect.configure({ timeout })(received);
 
 const workerOption = { option: true, scope: 'worker' };
 

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { project, run } from './support.mjs';
@@ -140,4 +142,62 @@ test('scenarios can be named by lines and shared by shards', async t => {
     lines('--shard', '1/3'), lines('--shard', '2/3')
   ]);
   assert.deepEqual([a, b, c, d, e], [[2, 9], [8, 9], [10], [2, 10], [8]]);
+});
+
+test('tests that a helper declares belong to the line that calls it', async t => {
+  const files = {
+    'helper.ts': `import { test } from '@openassert/spectrum';
+export const share = (name: string) => {
+  test('shared ' + name, () => {});
+  test.describe('group ' + name, () => { test('inner ' + name, () => {}); });
+};
+export const only = () => test.only('alone', () => {});`,
+    'a.spec.ts': `import { test } from '@openassert/spectrum'; import { share } from './helper';
+test('two', () => {});
+test('three', () => {});
+share('a');
+test.describe('here', () => {
+  share('b');
+});
+share('c'); share('d');`,
+    'only.spec.ts': `import { only } from './helper';\nonly();`,
+    'reporter.ts': `import { writeFileSync } from 'node:fs';
+      export default class { onBegin(_: any, suite: any) { writeFileSync('places', suite.allTests().map((test: any) => [test.title, test.location, test.parent.location].map(each => JSON.stringify(each)?.replaceAll(import.meta.dirname, '')).join(' ')).join('\\n')); } }`
+  };
+  const select = async (...filters) => {
+    const { code, output, report } = await run(project(t, files), ['--list', ...filters]);
+    assert.equal(code, 0, output);
+    return titles({ report });
+  };
+  const [three, four, five, six, eight, column] = await Promise.all(['a.spec.ts:3', 'a.spec.ts:4', 'a.spec.ts:5', 'a.spec.ts:6', 'a.spec.ts:8', 'a.spec.ts:8:13'].map(filter => select(filter)));
+  assert.deepEqual([three, four, five, six], [['three'], ['shared a', 'inner a'], ['shared b', 'inner b'], ['shared b', 'inner b']]);
+  assert.deepEqual([eight, column], [['shared c', 'inner c', 'shared d', 'inner d'], ['shared d', 'inner d']]);
+
+  const forbidden = await run(project(t, files), ['only.spec.ts', '--forbid-only']);
+  assert.match(forbidden.output, /helper\.ts:6: `\.only` is not allowed: alone/);
+  const root = project(t, files, { reporter: ['./reporter.ts'] });
+  assert.equal((await run(root, ['a.spec.ts:3', 'a.spec.ts:4'])).code, 0);
+  assert.deepEqual(readFileSync(join(root, 'places'), 'utf8').split('\n'), [
+    '"three" {"file":"/a.spec.ts","line":3,"column":1} {"file":"/a.spec.ts","line":0,"column":0}',
+    '"shared a" {"file":"/helper.ts","line":3,"column":3} {"file":"/a.spec.ts","line":0,"column":0}',
+    '"inner a" {"file":"/helper.ts","line":4,"column":42} {"file":"/helper.ts","line":4,"column":8}'
+  ]);
+});
+
+test('folders may have brackets in their names', async t => {
+  const files = {
+    'app/(group)/[id]/a.spec.ts': `import { test, expect } from '@openassert/spectrum';
+import { handlers } from './routes (old)/handlers';
+test('one', () => {});
+test('two', () => { expect(1).toBe(2); });
+test('three', () => { handlers['/api (v1)'](); });`,
+    'app/(group)/[id]/routes (old)/handlers.ts': `export const handlers: Record<string, () => void> = {\n  '/api (v1)': () => { throw new Error('from a handler'); }\n};`
+  };
+  const root = project(t, files);
+  const { outcome, output, test: find } = await run(root);
+  assert.deepEqual(outcome, { one: 'passed', two: 'failed', three: 'failed' }, output);
+  assert.match(find('two').attempts[0].errors[0].location, /^app\/\(group\)\/\[id\]\/a\.spec\.ts:4:31$/);
+  assert.match(find('three').attempts[0].errors[0].location, /^app\/\(group\)\/\[id\]\/routes \(old\)\/handlers\.ts:2:30\n {4}at app\/\(group\)\/\[id\]\/a\.spec\.ts:5:/);
+  assert.match(output, /> +4 \| test\('two'/);
+  assert.deepEqual((await run(root, ['app/(group)/[id]/a.spec.ts:3'])).outcome, { one: 'passed' });
 });

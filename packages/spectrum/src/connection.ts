@@ -44,8 +44,15 @@ export function connectToParent<Command>(execute: (command: Command) => void): C
       lines.forEach(line => execute(JSON.parse(line) as Command));
     }
   });
-  // Without the parent there is nobody to report to.
-  const quit = () => process.kill(process.pid, 'SIGKILL');
+  // Without the parent there is nobody to report to, and nobody who could end what this process started.
+  const quit = () => {
+    try {
+      process.kill(-process.pid, 'SIGKILL');
+    } catch {
+      // Windows has no groups.
+      process.kill(process.pid, 'SIGKILL');
+    }
+  };
   socket.on('close', quit);
   socket.on('error', quit);
   return {

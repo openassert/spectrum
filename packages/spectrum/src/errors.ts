@@ -76,6 +76,9 @@ function calleeLength(url: string, line: number, column: number): number {
 
 export function originalPosition(url: string, line: number, column: number): Frame | undefined {
   const module = modules.get(url);
+  if (module?.adopted) {
+    return { path: module.path, line, column };
+  }
   const entry = module && sourceMap(url)?.findEntry(line - 1, column - 1);
   if (!module || !entry || !('originalLine' in entry)) {
     return undefined;
@@ -84,8 +87,10 @@ export function originalPosition(url: string, line: number, column: number): Fra
   return { path: module.path, line: entry.originalLine + 1, column: entry.originalColumn + 1 - (back <= entry.originalColumn ? back : 0) };
 }
 
-/** Some libraries turn the addresses in their errors into paths. */
-const FRAME = /((?:file:\/\/|\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)/;
+/** How the place of a call begins. Some libraries turn the addresses in their errors into paths. */
+const START = '(?:file:\\/\\/|\\/|[A-Za-z]:[\\\\/])';
+/** Folders may have brackets in their names. What stands before the last ` (` is the name of a function, which may look like a path. */
+const FRAME = new RegExp(`(${START}(?:(?! \\(${START}).)*?):(\\d+):(\\d+)`);
 
 const urlOf = (address: string): string => (address.startsWith('file:') ? address : pathToFileURL(address).href);
 
@@ -107,14 +112,19 @@ export function readable(message: string, error: Error): string {
     .replaceAll('__vite_ssr_import_meta__', 'import.meta');
 }
 
-/** Where compiled code called a function of the runner. */
-export function callerFrame(below: Function): { url: string; line: number; column: number } | undefined {
+/** The calls that led to a function of the runner. */
+export function callStack(below: Function, depth = 100): string {
   const holder: { stack?: string } = {};
   const limit = Error.stackTraceLimit;
-  Error.stackTraceLimit = 1;
+  Error.stackTraceLimit = depth;
   Error.captureStackTrace(holder, below);
   Error.stackTraceLimit = limit;
-  const match = FRAME.exec(holder.stack ?? '');
+  return holder.stack ?? '';
+}
+
+/** Where compiled code called a function of the runner. */
+export function callerFrame(below: Function): { url: string; line: number; column: number } | undefined {
+  const match = FRAME.exec(callStack(below, 1));
   return match ? { url: urlOf(match[1]), line: Number(match[2]), column: Number(match[3]) } : undefined;
 }
 
@@ -164,8 +174,8 @@ function originalLine(line: string): string {
 
 const isCall = (line: string): boolean => /^\s*at /.test(line);
 
-/** Calls of the runner and of Node itself. */
-const isForeign = (line: string): boolean => /\(?node:/.test(line) || line.includes(runtime.url) || line.includes(runtime.path);
+/** Calls of the runner and of Node itself. Modules run as generators. */
+const isForeign = (line: string): boolean => /\(?node:|^\s*at (\[object Generator\]|Generator)\.next \(<anonymous>\)$/.test(line) || line.includes(runtime.url) || line.includes(runtime.path);
 
 /** An error as text: message, stack with original positions, and what caused it. */
 export function describeError(error: Error): string {

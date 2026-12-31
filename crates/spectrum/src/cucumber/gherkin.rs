@@ -187,8 +187,8 @@ pub struct PickleStep {
     pub text: String,
     #[serde(rename = "type")]
     kind: KeywordType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    argument: Option<PickleArgument>,
+    #[serde(skip_serializing_if = "PickleArguments::is_empty")]
+    argument: PickleArguments,
     ast_node_ids: Vec<String>,
     #[serde(skip)]
     pub keyword: String,
@@ -198,14 +198,36 @@ pub struct PickleStep {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum PickleArgument {
-    DataTable { rows: Vec<PickleRow> },
-    #[serde(rename_all = "camelCase")]
-    DocString {
-        content: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        media_type: Option<String>,
-    },
+struct PickleArguments {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_table: Option<PickleTable>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doc_string: Option<PickleDocString>,
+}
+
+impl PickleArguments {
+    fn is_empty(&self) -> bool {
+        self.data_table.is_none() && self.doc_string.is_none()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickleTable {
+    /// Which one it is, counted from 1. Only if there are both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argument_index: Option<u8>,
+    rows: Vec<PickleRow>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickleDocString {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argument_index: Option<u8>,
+    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_type: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -541,8 +563,12 @@ impl<'t> Parser<'t> {
             let Some((keyword, keyword_type)) = self.dialect.step(line.trimmed) else { break };
             let (location, text) = (line.location(), line.trimmed[keyword.len()..].trim().to_string());
             self.position += 1;
-            let rows = self.rows()?;
-            let doc_string = if rows.is_empty() { self.doc_string()? } else { None };
+            // One of each, in either order.
+            let mut rows = self.rows()?;
+            let doc_string = self.doc_string()?;
+            if rows.is_empty() && doc_string.is_some() {
+                rows = self.rows()?;
+            }
             let data_table = rows.first().map(|row| row.location).map(|location| DataTable { location, rows });
             steps.push(Step { id: id(), location, keyword: keyword.into(), keyword_type, text, data_table, doc_string });
         }
@@ -683,12 +709,16 @@ impl<'d> Compiler<'d> {
                 last = step.keyword_type;
             }
             let fill = |text: &str| if own { fill(text) } else { text.to_string() };
-            let table = step.data_table.as_ref().map(|table| PickleArgument::DataTable {
+            let both = step.data_table.as_ref().zip(step.doc_string.as_ref());
+            let table_first = both.map(|(table, text)| table.location.line < text.location.line);
+            let data_table = step.data_table.as_ref().map(|table| PickleTable {
+                argument_index: table_first.map(|first| if first { 1 } else { 2 }),
                 rows: table.rows.iter().map(|row| PickleRow {
                     cells: row.cells.iter().map(|cell| PickleCell { value: fill(&cell.value) }).collect(),
                 }).collect(),
             });
-            let doc_string = step.doc_string.as_ref().map(|text| PickleArgument::DocString {
+            let doc_string = step.doc_string.as_ref().map(|text| PickleDocString {
+                argument_index: table_first.map(|first| if first { 2 } else { 1 }),
                 content: fill(&text.content),
                 media_type: text.media_type.as_deref().map(fill),
             });
@@ -696,7 +726,7 @@ impl<'d> Compiler<'d> {
                 id: id(),
                 text: fill(&step.text),
                 kind: last,
-                argument: table.or(doc_string),
+                argument: PickleArguments { data_table, doc_string },
                 ast_node_ids: std::iter::once(step.id.clone()).chain(row_id.clone().filter(|_| own)).collect(),
                 keyword: step.keyword.clone(),
                 line: step.location.line,
@@ -765,6 +795,7 @@ mod tests {
             ("Feature: f\n  Scenario: s\n    Given x\n    Gven y", "4: Expected a step, but found `Gven y`"),
             ("Feature: f\n  Scenario: s\n    Given x\n      | a |\n      | b | c |", "5: This row has another number of cells than the first one"),
             ("Feature: f\n  Scenario: s\n    Given x\n    \"\"\"\n    open", "4: This text has no end"),
+            ("Feature: f\n  Scenario: s\n    Given x\n      | a |\n    ```\n    ```\n      | b |", "7: Expected a step, but found `| b |`"),
             ("Feature: f\n  Scenario: s\n  @tag", "3: Expected a scenario, a rule or examples below these tags, but the file ends here"),
             ("@a b\nFeature: f", "1: A tag may not contain whitespace: `@a b`"),
             ("# language: xx\nFeature: f", "1: Unknown language `xx`"),

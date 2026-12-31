@@ -79,23 +79,44 @@ pub fn find(directory: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
 
 /// Like `find`, but what an earlier pattern matches comes first. Patterns may lead out of the directory.
 pub fn in_order(directory: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
+    search(directory, patterns, None)
+}
+
+/// Like `in_order`, but a folder that a pattern matches stands for the files in it that match `inside`.
+pub fn with_folders(directory: &Path, patterns: &[String], inside: &str) -> Result<Vec<PathBuf>> {
+    search(directory, patterns, Some(inside))
+}
+
+fn search(directory: &Path, patterns: &[String], inside: Option<&str>) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = vec![];
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for pattern in patterns {
+        let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+        if let Some(inside) = inside.filter(|_| matches!(pattern, "" | ".")) {
+            files.extend(find(directory, &[inside.into()])?.into_iter().filter(|path| seen.insert(path.clone())));
+            continue;
+        }
         // Only look where the pattern can match, since projects may have large folders elsewhere.
-        let parts: Vec<&str> = pattern.trim_start_matches("./").split('/').collect();
+        let parts: Vec<&str> = pattern.split('/').collect();
         let fixed = parts[..parts.len() - 1].iter().take_while(|part| !part.contains(['*', '?', '[', '{', '\\'])).count();
         let Ok(base) = dunce::canonicalize(directory.join(parts[..fixed].join("/"))) else { continue };
         let matcher = glob_set(&[parts[fixed..].join("/")])?;
-        let mut found: Vec<PathBuf> = WalkBuilder::new(&base)
+        let deep = pattern.contains("**");
+        let entries = WalkBuilder::new(&base)
             .standard_filters(false)
+            .max_depth((!deep).then_some(parts.len() - fixed))
             .filter_entry(|entry| entry.depth() == 0 || (entry.file_name() != "node_modules" && entry.file_name() != ".git"))
             .build()
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .map(ignore::DirEntry::into_path)
-            .filter(|path| path.strip_prefix(&base).is_ok_and(|path| matcher.is_match(path)))
-            .collect();
+            .filter(|entry| entry.path().strip_prefix(&base).is_ok_and(|path| matcher.is_match(path)));
+        let mut found: Vec<PathBuf> = vec![];
+        for entry in entries {
+            match (entry.file_type(), inside) {
+                (Some(kind), _) if kind.is_file() => found.push(entry.into_path()),
+                (Some(kind), Some(inside)) if kind.is_dir() => found.append(&mut in_order(entry.path(), &[inside.into()])?),
+                _ => {}
+            }
+        }
         found.retain(|path| seen.insert(path.clone()));
         found.sort();
         files.append(&mut found);

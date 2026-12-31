@@ -72,6 +72,16 @@ test('retries turn a recovered failure into a flaky test', async t => {
   assert.equal(report.tests.find(({ titles }) => titles[0] === 'never').attempts.length, 2);
 });
 
+test('a shared module that failed to load gets another chance', async t => {
+  const root = project(t, {
+    'connection.ts': `import { appendFileSync, readFileSync } from 'node:fs';\nappendFileSync('log', 'x');\nif (readFileSync('log', 'utf8') === 'x') throw new Error('no connection');`,
+    'a.spec.ts': `${head}for (const name of ['a', 'b']) test(name, async () => { await import('./connection'); });`
+  }, { concurrency: 1, retries: 1, shared: ['connection.ts'] });
+  const { code, outcome, output } = await run(root);
+  assert.deepEqual([code, outcome], [0, { a: 'flaky', b: 'passed' }], output);
+  assert.equal(readFileSync(join(root, 'log'), 'utf8'), 'xx');
+});
+
 test('stray errors fail the test that caused them, not its neighbours', async t => {
   const root = project(t, {
     'a.spec.ts': `${head}
@@ -227,7 +237,6 @@ test('whoever stops a whole group of processes still gets a clean end', { skip: 
     'reporter.ts': `import { writeFileSync } from 'node:fs'; export default class { onEnd(result: any) { writeFileSync('reported', result.status); } }`
   }, { concurrency: 1, globalTeardown: 'teardown.ts', reporter: ['./reporter.ts'] });
   const { code, outcome, output } = await run(root, [], {
-    detached: true,
     onStart: async child => {
       await new Promise(resolve => setTimeout(resolve, 900));
       process.kill(-child.pid, 'SIGTERM');
@@ -239,4 +248,59 @@ test('whoever stops a whole group of processes still gets a clean end', { skip: 
   assert.deepEqual(outcome, { running: 'passed', waiting: 'didNotRun' });
   assert.ok(existsSync(join(root, 'released')) && existsSync(join(root, 'torn-down')), output);
   assert.equal(readFileSync(join(root, 'reported'), 'utf8'), 'interrupted');
+});
+
+test('a stuck process never holds up the run', async t => {
+  // Each scenario brings its whole feature along, so together they are more than what fits into a connection.
+  const words = Array.from({ length: 20 }, (_, line) => `    Some words that make line ${line} of this feature longer than it has to be, as people do`).join('\n');
+  const root = project(t, {
+    'features/a.feature': `Feature: F\n${words}\n  Scenario: stuck\n    Given it never ends\n${Array.from({ length: 300 }, (_, index) => `  Scenario: s${index}\n    Given it works`).join('\n')}`,
+    'features/steps.ts': `import { Given } from '@cucumber/cucumber';\nGiven('it never ends', () => { for (;;) {} });\nGiven('it works', () => new Promise(resolve => setTimeout(resolve, 5)));`
+  }, { concurrency: 64, hangTimeout: 1500, cucumber: {} });
+  const { code, report, output, test: find } = await run(root);
+  assert.equal(code, 1, output);
+  assert.deepEqual([report.totals.passed, report.totals.failed], [300, 1], output);
+  assert.match(find('stuck').attempts.at(-1).errors[0].message, /did not respond for 1\.5s/);
+});
+
+test('a second Ctrl-C also ends what the setup, tests and reporters started', { skip: process.platform === 'win32' }, async t => {
+  const start = `import { spawn } from 'node:child_process'; import { appendFileSync } from 'node:fs';
+    const start = () => appendFileSync('started', spawn('sleep', ['30'], { stdio: 'ignore' }).pid + '\\n');`;
+  const specs = {
+    'while a test is stuck': `test('stuck', () => { start(); for (;;) {} });`,
+    'while fixtures are torn down': `
+      const own = test.extend<{}, { asset: number }>({ asset: [async ({}, use) => { await use(1); await sleep(15000); }, { scope: 'worker' }] });
+      own('ends', async ({ asset }) => { start(); await sleep(500 * asset); });`
+  };
+  await Promise.all(Object.entries(specs).map(async ([when, spec]) => {
+    const root = project(t, {
+      'setup.ts': `${start} export default () => { start(); };`,
+      'reporter.ts': `${start} export default class { onBegin() { start(); } }`,
+      'a.spec.ts': `${head}${start} ${spec}`
+    }, { globalSetup: 'setup.ts', reporter: ['./reporter.ts'] });
+    const started = () => (existsSync(join(root, 'started')) ? readFileSync(join(root, 'started'), 'utf8').trim().split('\n').map(Number) : []);
+    const runs = pid => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    const { code, output } = await run(root, [], {
+      onStart: async child => {
+        while (started().length < 3 && child.exitCode === null) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        process.kill(-child.pid, 'SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        process.kill(-child.pid, 'SIGINT');
+      }
+    });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const left = started().filter(runs);
+    left.forEach(pid => process.kill(pid, 'SIGKILL'));
+    assert.equal(code, 130, output);
+    assert.equal(started().length, 3);
+    assert.deepEqual(left, [], `nothing stays behind ${when}`);
+  }));
 });

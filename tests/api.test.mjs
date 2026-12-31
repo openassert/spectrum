@@ -142,7 +142,8 @@ test('assertions', async t => {
         await expect.poll(() => ++calls, { intervals: [5] }).toBe(4);
         await expect.poll(async () => ++calls, { intervals: [5] }).not.toBeLessThan(8);
         await expect(() => { if (++calls < 12) throw new Error('early'); }).toPass({ intervals: [5] });
-        expect(calls).toBe(12);
+        await expect.configure({ timeout: 1 })(() => { if (++calls < 16) throw new Error('early'); }).toPass({ intervals: [5] });
+        expect(calls).toBe(16);
       });
       test('message', () => { expect(1, 'numbers must agree').toBe(2); });
       test('soft', () => { expect.soft(1).toBe(2); expect.soft('a').toBe('b'); console.log('reached the end'); });

@@ -11,20 +11,21 @@ use std::{
 use anyhow::Result;
 use globset::GlobSet;
 use oxc::{
-    allocator::{Allocator, CloneIn, TakeIn},
+    allocator::{Allocator, CloneIn, TakeIn, Vec as ArenaVec},
     ast::{
         builder::AstBuilder,
         ast::{
-            Argument, AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
-            ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, Program, SimpleAssignmentTarget, Statement, StringLiteral,
-            TaggedTemplateExpression, UpdateExpression,
+            Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, AwaitExpression, CallExpression,
+            ExportAllDeclaration, ExportFromDeclaration, Expression, ForOfStatement, Function, ImportDeclaration,
+            ImportDeclarationSpecifier, ImportExpression, Program, SimpleAssignmentTarget, Statement, StringLiteral,
+            TaggedTemplateExpression, UpdateExpression, VariableDeclaration, VariableDeclarationKind,
         },
     },
     ast_visit::{Visit, VisitMut, walk, walk_mut},
     codegen::{Codegen, CodegenOptions},
     diagnostics::OxcDiagnostic,
     parser::Parser,
-    semantic::SemanticBuilder,
+    semantic::{ScopeFlags, SemanticBuilder},
     span::SourceType,
     transformer::{HelperLoaderMode, TransformOptions, Transformer},
     transformer_plugins::ModuleRunnerTransform,
@@ -57,8 +58,11 @@ pub struct Origin {
 #[derive(Debug, Default, Serialize)]
 pub struct Module {
     pub kind: Kind,
-    /// The body of a function, which receives everything that connects the module to others. JSON as it is.
+    /// The body of a function, which receives everything that connects the module to others. Modules yield what they
+    /// import, so that the other side can wait for it or not. JSON as it is.
     pub code: String,
+    /// Whether a module has an `await` outside of functions.
+    pub waits: bool,
     /// Only needed for errors, so it is not part of what every process reads.
     #[serde(skip)]
     pub origin: Origin,
@@ -177,6 +181,8 @@ impl<'c> Compiler<'c> {
             return Err(fail(&parsed.diagnostics));
         }
         let mut program = parsed.program;
+        // Only the first line of a file may start with `#!`.
+        program.hashbang = None;
         let common_js = matches!(extension, "cjs" | "cts") || (extension == "js" && !program.source_type.is_module());
         let scoping = SemanticBuilder::new()
             .with_excess_capacity(2.0)
@@ -201,10 +207,13 @@ impl<'c> Compiler<'c> {
             .collect();
 
         let mut names = vec![];
-        if !common_js {
+        if common_js {
+            LaterImports(AstBuilder::from_program(&allocator, &program)).visit_program(&mut program);
+        } else {
             prepare_imports(&allocator, &mut program);
             names = import_names(&program);
             ModuleRunnerTransform::new().transform(&allocator, &mut program, transformed.scoping);
+            yield_imports(&allocator, &mut program);
         }
         let printed = Codegen::new()
             .with_options(CodegenOptions {
@@ -214,7 +223,7 @@ impl<'c> Compiler<'c> {
             .build(&program);
         let map = printed.map.map(|map| map.to_json_string()).unwrap_or_default();
         let kind = if common_js { Kind::CommonJs } else { Kind::Module };
-        let module = Module { kind, code: printed.code, origin: Origin { map, names }, imports, shared };
+        let module = Module { kind, code: printed.code, waits: scan.waits, origin: Origin { map, names }, imports, shared };
         Ok(Compiled::Module(module, scan.globals))
     }
 
@@ -335,6 +344,40 @@ impl<'a> VisitMut<'a> for Tags<'a> {
     }
 }
 
+/// Turns `await __vite_ssr_import__(…)` into `yield __vite_ssr_import__(…)`.
+fn yield_imports<'a>(allocator: &'a Allocator, program: &mut Program<'a>) {
+    let builder = AstBuilder::from_program(allocator, program);
+    let declarations = program.body.iter_mut().filter_map(|statement| match statement {
+        Statement::VariableDeclaration(declaration) => Some(declaration),
+        _ => None,
+    });
+    for init in declarations.flat_map(|declaration| &mut declaration.declarations).filter_map(|each| each.init.as_mut()) {
+        if let Expression::AwaitExpression(waiting) = init
+            && let Expression::CallExpression(call) = &waiting.argument
+            && matches!(&call.callee, Expression::Identifier(callee) if callee.name == "__vite_ssr_import__")
+        {
+            let argument = waiting.argument.take_in(&builder);
+            *init = Expression::new_yield_expression(waiting.span, false, Some(argument), &builder);
+        }
+    }
+}
+
+/// `import()` in CommonJS files. `ModuleRunnerTransform` does the same in modules.
+struct LaterImports<'a>(AstBuilder<'a>);
+
+impl<'a> VisitMut<'a> for LaterImports<'a> {
+    fn visit_expression(&mut self, it: &mut Expression<'a>) {
+        walk_mut::walk_expression(self, it);
+        if let Expression::ImportExpression(import) = it {
+            let options = import.options.take().map(Argument::from);
+            let arguments = std::iter::once(Argument::from(import.source.take_in(&self.0))).chain(options);
+            let arguments = ArenaVec::from_iter_in(arguments, &self.0);
+            let callee = Expression::new_identifier(import.span, "__vite_ssr_dynamic_import__", &self.0);
+            *it = Expression::new_call_expression(import.span, callee, None, arguments, false, &self.0);
+        }
+    }
+}
+
 /// Errors quote the compiled code, which counts imports instead of naming them.
 fn import_names(program: &Program) -> Vec<BTreeMap<String, String>> {
     let names = |import: &ImportDeclaration| {
@@ -360,6 +403,9 @@ fn import_names(program: &Program) -> Vec<BTreeMap<String, String>> {
 struct Scan {
     imports: BTreeSet<String>,
     globals: BTreeSet<String>,
+    /// How many functions the current place is in.
+    depth: usize,
+    waits: bool,
 }
 
 impl Scan {
@@ -379,6 +425,33 @@ impl Scan {
 }
 
 impl<'a> Visit<'a> for Scan {
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.depth += 1;
+        walk::walk_function(self, it, flags);
+        self.depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.depth += 1;
+        walk::walk_arrow_function_expression(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
+        self.waits |= self.depth == 0;
+        walk::walk_await_expression(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        self.waits |= self.depth == 0 && it.r#await;
+        walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+        self.waits |= self.depth == 0 && it.kind == VariableDeclarationKind::AwaitUsing;
+        walk::walk_variable_declaration(self, it);
+    }
+
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         self.import(&it.source);
     }

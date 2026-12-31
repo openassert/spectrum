@@ -40,14 +40,26 @@ test('tests can use a page of the Playwright in the project', { skip }, async t 
       test('fails', async ({ page }) => {
         await page.goto('/');
         await expect(page.locator('h1')).toHaveText('Bye');
+      });
+      test('waits longer', async ({ page }) => {
+        await page.goto('/');
+        await page.evaluate(() => { setTimeout(() => { document.querySelector('h1')!.textContent = 'Bye'; }, 600); });
+        await expect.configure({ timeout: 3000 })(page.locator('h1')).toHaveText('Bye');
+      });
+      test('does not wait', async ({ page }) => {
+        await page.goto('/');
+        const startedAt = Date.now();
+        await expect.configure({ timeout: 1 }).soft(page.locator('h1')).toHaveText('Bye');
+        expect(Date.now() - startedAt).toBeLessThan(250);
       });`
   }, { alias: { '@playwright/test': '@openassert/spectrum' }, use: { baseURL: url }, expectTimeout: 300, concurrency: 2 });
   symlinkSync(join(bench, 'node_modules'), join(root, 'node_modules'));
   const { outcome, output, test: find } = await run(root);
-  assert.deepEqual(outcome, { page: 'passed', 'browser and storage': 'passed', fails: 'failed' }, output);
+  assert.deepEqual(outcome, { page: 'passed', 'browser and storage': 'passed', fails: 'failed', 'waits longer': 'passed', 'does not wait': 'failed' }, output);
   const [error] = find('fails').attempts[0].errors;
   assert.match(error.message, /toHaveText[^]*Bye/);
   assert.match(error.location, /^a\.spec\.ts:21:/);
+  assert.equal(find('does not wait').attempts[0].errors.length, 1);
 });
 
 test('without Playwright, only tests that want a browser fail', async t => {

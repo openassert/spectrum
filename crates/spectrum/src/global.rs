@@ -14,7 +14,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    hosts::{Event, Hosts},
+    hosts::{Event, Hosts, abort},
     protocol::{Command, Deferred, Message, TestError},
     report::Reporter,
 };
@@ -74,8 +74,7 @@ impl GlobalHooks {
                 reporter.notice(&format!("Stopping. {name} may finish first. Press Ctrl-C again to stop now."));
             }
             if interrupts > interrupts_before.max(1) {
-                self.hosts.stop();
-                std::process::exit(130);
+                abort();
             }
         }
         let message = format!("{name} failed\n{}", self.stop_reason());

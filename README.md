@@ -73,12 +73,14 @@ spectrum --shard 1/3          # one of three parts, for several machines
 spectrum --json report.json   # also write a report, or with --list the selection
 ```
 
-Several paths and lines add up. If a path names a file, only that file is meant.
+Several paths and lines add up. If a path names a file, only that file is meant. If tests are declared by a function in
+another file, the line that calls it selects them.
 
 Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 when interrupted.
 
 After Ctrl-C or a `SIGTERM`, as CI servers send it to cancel a job, running tests may finish and clean up. No new test
-starts, and reporters and the global teardown still run. A second request more than a second later stops everything.
+starts, and reporters and the global teardown still run. A second request more than a second later stops everything,
+including programs that the setup, tests or reporters started.
 
 `spectrum.config.json` is optional:
 
@@ -111,7 +113,7 @@ starts, and reporters and the global teardown still run. A second request more t
 | `use` | | Fixture options for every test |
 | `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
 | `globalSetup`, `globalTeardown` | | Files that run before and after all tests, see below |
-| `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
+| `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)``. CommonJS and JSON files do not need it |
 | `reporter` | | Your own reporters, see below |
 | `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
 | `printOutput` | `false` | Print what each test wrote once it ends, also if it passed and with `quiet`. Also `--print-output` |
@@ -216,7 +218,7 @@ spectrum --list                         # also names steps without a definition,
 
 `paths`, `import`, `require`, `tags`, `retryTagFilter` and `worldParameters` mean the same as in Cucumber's own
 configuration. Use `require` instead of `import` if your project does so today: packages are then loaded as by `require`,
-and some of them have another build for that.
+and some of them have another build for that. A folder stands for the features or step files in it, also those in TypeScript.
 
 A slot plays the part of one of Cucumber's workers:
 
@@ -228,6 +230,7 @@ A slot plays the part of one of Cucumber's workers:
 - A slot only loads step files that its scenarios need. Files that also define hooks, a World, parameter types or
   timeouts are always loaded.
 - Steps and hooks that come from a package count for all slots.
+- A step whose parameter type is not defined anywhere is left out, with a warning. Only scenarios that need it fail.
 - `setParallelCanAssign` decides which scenarios run at the same time. If a few scenarios only share an account, `limits`
   is simpler.
 - `timeout` does not apply. Steps and hooks have their own, 5 seconds unless `setDefaultTimeout` changes it.

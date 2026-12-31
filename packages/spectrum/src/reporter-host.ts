@@ -94,7 +94,7 @@ class TestNode implements TestCase {
   constructor({ file, title, line, tags, retries, skip, detail }: PlannedTest, parent: SuiteNode) {
     this.id = detail.id;
     this.title = title;
-    this.location = { file, line, column: detail.column };
+    this.location = { file: detail.path ?? file, line, column: detail.column };
     this.parent = parent;
     this.tags = tags;
     this.retries = retries;
@@ -195,6 +195,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   let tests: TestNode[] = [];
   const open = new Map<TestNode, TestResult>();
   let loaded = false;
+  let broken = false;
   let working = false;
   /** Events of tests that ran before all spec files were loaded. */
   let early: Command[] | undefined = [];
@@ -248,8 +249,8 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
     tests = planned.map(test => {
       const place = { file: test.file, line: 0, column: 0 };
       const file = projectSuite.child('file', relative(testDir, test.file).replaceAll('\\', '/'), place);
-      const parent = test.detail.suites.reduce((node, { title, line, column }) => (
-        node.child('describe', title, { file: test.file, line, column })
+      const parent = test.detail.suites.reduce((node, { title, path, line, column }) => (
+        node.child('describe', title, { file: path ?? test.file, line, column })
       ), file);
       return new TestNode(test, parent);
     });
@@ -421,6 +422,11 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
 
   /** Reporters see one event after the other, and none before all of them are loaded. */
   async function work(): Promise<void> {
+    if (broken) {
+      // The parent knows why, but it may still ask before it has read that.
+      queue.splice(0).filter(({ t }) => t === 'settle' || t === 'end').forEach(({ t }) => connection.send({ t: 'finished', to: t, errors: [] }));
+      return;
+    }
     if (working || !loaded) {
       return;
     }
@@ -435,5 +441,9 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
     loaded = true;
     connection.send({ t: 'finished', to: 'load', errors: [] });
     return work();
-  }, error => connection.send({ t: 'finished', to: 'load', errors: [reportError(error)] }));
+  }, error => {
+    broken = true;
+    connection.send({ t: 'finished', to: 'load', errors: [reportError(error)] });
+    return work();
+  });
 }

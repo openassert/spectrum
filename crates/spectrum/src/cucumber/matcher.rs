@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use regress::Regex;
 use serde::Deserialize;
 
-use super::expression::{self, Parameters};
+use super::expression::{self, Parameters, Source};
 
 /// A step definition as the Node side saw it.
 #[derive(Debug, Clone, Deserialize)]
@@ -45,24 +45,33 @@ pub struct Matcher {
     by_word: HashMap<String, Vec<usize>>,
     /// Those without such a word.
     always: Vec<usize>,
+    /// Definitions that cannot match anything, with the parameter type that nobody defined.
+    pub left_out: Vec<(Definition, String)>,
 }
 
 impl Matcher {
     /// Fails with the position and the problem of a definition that is not valid.
     pub fn new(definitions: Vec<Definition>, parameters: &Parameters) -> Result<Self, (Definition, String)> {
-        let prepared: Vec<(Entry, Vec<String>)> = definitions
+        let (prepared, left_out): (Vec<_>, Vec<_>) = definitions
             .into_par_iter()
             .enumerate()
             .map(|(position, definition)| {
                 let definition = Definition { position, ..definition };
                 let source = match definition.flags {
                     Some(_) => definition.source.clone(),
-                    None => expression::source(&definition.source, parameters).map_err(|problem| (definition.clone(), problem))?,
+                    None => match expression::source(&definition.source, parameters).map_err(|problem| (definition.clone(), problem))? {
+                        Source::Regex(source) => source,
+                        Source::UnknownType(name) => return Ok(Err((definition, name))),
+                    },
                 };
                 let words = required_words(&source, definition.flags.as_deref().unwrap_or_default());
-                Ok((Entry { definition, source, regex: OnceLock::new() }, words))
+                Ok(Ok((Entry { definition, source, regex: OnceLock::new() }, words)))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .partition(Result::is_ok);
+        let prepared: Vec<(Entry, Vec<String>)> = prepared.into_iter().filter_map(Result::ok).collect();
+        let left_out = left_out.into_iter().filter_map(Result::err).collect();
         let mut uses: HashMap<&str, usize> = HashMap::new();
         for word in prepared.iter().flat_map(|(_, words)| words) {
             *uses.entry(word).or_default() += 1;
@@ -75,7 +84,7 @@ impl Matcher {
                 None => always.push(position),
             }
         }
-        Ok(Self { entries: prepared.into_iter().map(|(entry, _)| entry).collect(), by_word, always })
+        Ok(Self { entries: prepared.into_iter().map(|(entry, _)| entry).collect(), by_word, always, left_out })
     }
 
     /// All definitions that match, in the order in which they were made.
@@ -182,8 +191,8 @@ mod tests {
     #[test]
     fn explains_expressions_that_are_not_valid() {
         for (expression, problem) in [
-            ("a {shape}", "there is no parameter type `shape`"),
             ("a {int", "a `}` is missing"),
+            ("a {shape} {int", "a `}` is missing"),
             ("a (b", "a `)` is missing"),
             ("a ()", "an optional part is empty"),
             ("a (b {int})", "an optional part contains a parameter"),
@@ -194,6 +203,14 @@ mod tests {
         ] {
             assert_eq!(matcher(&[(expression, None)]).err(), Some(format!("{expression}: {problem}")));
         }
+    }
+
+    #[test]
+    fn leaves_out_what_needs_an_unknown_type() {
+        let matcher = matcher(&[("a {shape} or {form}", None), ("a {word} or {word}", None)]).unwrap();
+        let left_out: Vec<_> = matcher.left_out.iter().map(|(definition, name)| (definition.position, name.as_str())).collect();
+        assert_eq!(left_out, [(0, "shape")]);
+        assert_eq!(matcher.find("a b or c").unwrap().iter().map(|found| found.position).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

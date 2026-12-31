@@ -33,7 +33,17 @@ Feature: Basket
       two
         lines
       """
-    Then it holds 9 pieces
+    And I add and write:
+      | 1 |
+      """
+      one more
+      """
+    And I write and add:
+      """
+      one more
+      """
+      | 1 |
+    Then it holds 11 pieces
 
   @outline
   Scenario Outline: Adding <count> of "<name>"
@@ -60,6 +70,8 @@ Feature: Basket
         assert.deepEqual(table.raw()[0], ['name', 'count']);
         for (const { count } of table.hashes()) this.add(Number(count));
       });
+      When('I add and write:', function (table: DataTable, text: string) { assert.equal(text, 'one more'); this.add(Number(table.raw()[0][0])); });
+      When('I write and add:', function (text: string, table: DataTable) { assert.equal(text, 'one more'); this.add(Number(table.raw()[0][0])); });
       When('I write', (text: string) => assert.equal(text, 'two\\n  lines'));
       When(/^I add (\\d+) "([^"]*)"$/, async (count: string, name: string) => { await sleep(1); assert.match(name, /fig|kiwi/); world.add(Number(count)); });
       Then('it holds {int} pieces', function (count: number) { assert.equal(this.pieces, count); });
@@ -448,4 +460,79 @@ test('files listed under `require` get what packages offer to `require`', async 
   ]);
   assert.equal(required.code, 0, required.output);
   assert.equal(imported.code, 0, imported.output);
+});
+
+test('step files that cannot be loaded do not take scenarios with them', async t => {
+  const steps = `${imports}\nGiven('nothing', () => {});`;
+  const waiting = project(t, {
+    'setup.ts': `export default (config: any) => { config.defer('features/late.feature', new Promise(resolve => setTimeout(resolve, 50))); };`,
+    'teardown.ts': `import { writeFileSync } from 'node:fs'; writeFileSync('torn-down', '');`,
+    'features/a.feature': 'Feature: A\n  Scenario: s\n    Given nothing',
+    'features/late.feature': 'Feature: Late\n  Scenario: s\n    Given nothing',
+    'features/steps.ts': steps,
+    'features/broken.ts': `throw new Error('cannot load');`
+  }, { globalSetup: 'setup.ts', globalTeardown: 'teardown.ts', ...cucumber });
+  // Its first load only lists the steps. The second one is for the first scenario.
+  const once = project(t, {
+    'features/a.feature': 'Feature: F\n  Scenario: first\n    Given a step\n    Given nothing\n  Scenario: second\n    Given a step',
+    'features/hooks.ts': `${imports}\nBefore(() => log('before')); After(({ result, willBeRetried }) => log('after ' + result!.status + ' ' + willBeRetried)); AfterAll(() => log('end of a slot'));`,
+    'features/steps.ts': steps,
+    'features/flaky.ts': `${imports}\nlog('load');\nif (readFileSync('log', 'utf8').match(/load/g)!.length === 2) throw new Error('no connection');\nGiven('a step', () => log('step'));`.replace('appendFileSync }', 'appendFileSync, readFileSync }')
+  }, { concurrency: 1, retries: 1, ...cucumber });
+  const [late, retried] = await Promise.all([waiting, once].map(root => run(root)));
+  assert.equal(late.code, 1, late.output);
+  assert.match(late.output, /The step definitions could not be loaded\n\s+cannot load[^]*features\/broken\.ts:1/);
+  assert.ok(existsSync(join(waiting, 'torn-down')), 'the teardown runs');
+  assert.deepEqual([retried.code, retried.outcome], [0, { 'F › first': 'flaky', 'F › second': 'passed' }], retried.output);
+  assert.match(retried.test('first').attempts[0].errors[0].message, /^Given a step \(features\/a\.feature:3\)\nno connection/);
+  assert.deepEqual(logOf(once), ['load', 'before', 'load', 'after FAILED true', 'end of a slot', 'before', 'load', 'step', 'after PASSED false', 'before', 'step', 'after PASSED false', 'end of a slot']);
+});
+
+test('folders stand for the files in them', async t => {
+  const files = {
+    'specs/a.feature': 'Feature: A\n  Scenario: a\n    Given one\n    Given two',
+    'specs/deep/b.feature': 'Feature: B\n  Scenario: b\n    Given one',
+    'specs/notes.txt': 'Feature: no',
+    'packages/x/specs/c.feature': 'Feature: C\n  Scenario: c\n    Given two',
+    'steps/one.ts': `import { Given } from '@cucumber/cucumber';\nGiven('one', () => {});`,
+    'steps/more/two.js': `const { Given } = require('@cucumber/cucumber');\nGiven('two', () => {});`,
+    'steps/data.json': '{}'
+  };
+  const names = async (cucumber, ...args) => {
+    const { code, output, report } = await run(project(t, files, { cucumber }), args);
+    assert.equal(code, 0, output);
+    return report.tests.map(({ titles }) => titles.at(-1));
+  };
+  const [plain, slashes, wild, required, one] = await Promise.all([
+    names({ paths: ['specs'], import: ['steps'] }), names({ paths: ['./specs/'], import: ['./steps/'] }),
+    names({ paths: ['packages/*/specs', 'specs/deep'], import: ['ste*'] }), names({ paths: ['.'], require: ['steps'] }),
+    names({ paths: ['specs/a.feature', 'specs'], import: ['steps'] }, 'specs/deep/b.feature')
+  ]);
+  assert.deepEqual([plain, slashes, wild, required.sort(), one], [['a', 'b'], ['a', 'b'], ['c', 'b'], ['a', 'b', 'c'], ['b']]);
+});
+
+test('steps with an unknown parameter type are left out', async t => {
+  const root = project(t, {
+    'features/a.feature': 'Feature: F\n  Scenario: works\n    Given nothing',
+    'features/b.feature': 'Feature: F\n  Scenario: needs it\n    Given a round thing',
+    'features/steps.ts': `${imports}\nGiven('nothing', () => {});\nGiven('a {shape} thing', () => {});`
+  }, cucumber);
+  const [free, needed] = [await run(root, ['a.feature']), await run(root)];
+  assert.equal(free.code, 0, free.output);
+  assert.match(free.output, /features\/steps\.ts: the step `a \{shape\} thing` is left out, because there is no parameter type `shape`/);
+  assert.deepEqual([needed.code, needed.outcome], [1, { 'F › works': 'passed', 'F › needs it': 'failed' }], needed.output);
+  assert.match(needed.test('needs it').attempts[0].errors[0].message, /This step has no definition/);
+});
+
+test('only features with selected scenarios wait for data', async t => {
+  const feature = (name, tag) => `Feature: ${name}\n  ${tag}\n  Scenario: ${name}\n    Given nothing`;
+  const root = project(t, {
+    'setup.ts': `export default (config: any) => { config.defer('features/late/*.feature', new Promise(resolve => setTimeout(resolve, 50))); };`,
+    ...Object.fromEntries(['a', 'b', 'c', 'd'].map((name, index) => [`features/late/${name}.feature`, feature(name, index ? '@no' : '@yes')])),
+    'features/now.feature': feature('now', '@no'),
+    'features/steps.ts': `${imports}\nGiven('nothing', () => {});`
+  }, { globalSetup: 'setup.ts', cucumber: { tags: '@yes' } });
+  const { code, outcome, output } = await run(root);
+  assert.deepEqual([code, outcome], [0, { 'a › a': 'passed' }], output);
+  assert.match(output, /Running 0 tests from 0 files, 8 at once on 1 process\. 1 more files wait for the global setup\./);
 });

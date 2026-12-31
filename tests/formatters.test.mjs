@@ -46,6 +46,9 @@ AfterStep({ tags: '@flaky' }, ({ result }) => { if (result?.message) result.mess
 Given('a basket with {int} apple(s)', function (count: number) { this.add(count); });
 When('I add:', function (table: DataTable) { for (const { count } of table.hashes()) this.add(Number(count)); });
 When('I write', (text: string) => { assert.match(text, /a/); });
+When('I add and say:', function (table: DataTable, text: string) { this.add(Number(table.raw()[0][0])); assert.equal(text, 'hi pear'); });
+When('I say and add:', function (text: string, table: DataTable) { this.add(Number(table.raw()[0][0])); assert.equal(text, 'hi'); });
+Given('nobody uses this {shape}', () => {});
 When(/^I add (\\d+) "([^"]*)"(?: (more|less))?$/, function (count: string, _name: string, _more: string) { this.add(Number(count)); });
 Then('it holds {int} pieces', function (count: number) { if (this.pieces !== count) throw new Error(this.pieces + ' is not ' + count); });
 Given('the color {color}', function (color: string) { this.color = color; });
@@ -68,6 +71,25 @@ Given('it fails with a cause', () => { throw new Error('outer', { cause: new Ran
 Given('nothing', () => {});
 `;
 
+/** A step with a table and a text, which older versions cannot read. */
+const { version } = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
+const BOTH = version.localeCompare('13.3.0', undefined, { numeric: true }) < 0 ? '' : `  Scenario Outline: both arguments
+    When I add and say:
+      | <n> |
+      """
+      hi <name>
+      """
+    And I say and add:
+      """
+      hi
+      """
+      | 1 |
+    Then it holds 6 pieces
+    Examples:
+      | n | name |
+      | 3 | pear |
+`;
+
 const FEATURE = `@all
 Feature: Everything
   Words about it
@@ -85,7 +107,7 @@ Feature: Everything
       { "a": 1 }
       """
     Then it holds 5 pieces
-  Scenario: undefined
+${BOTH}  Scenario: undefined
     Given I have 3 "red" cars:
       | a |
     Then it holds 2 pieces
@@ -174,7 +196,7 @@ test('formatters get the same messages as from Cucumber', async t => {
   });
   const { code, output } = await run(root);
   assert.deepEqual([code, await theirs], [1, 1], output);
-  assert.match(output, /3 passed, 8 failed, 1 flaky, 2 skipped/, 'our own report is still there');
+  assert.match(output, BOTH ? /4 passed, 8 failed, 1 flaky, 2 skipped/ : /3 passed, 8 failed, 1 flaky, 2 skipped/, 'our own report is still there');
 
   const [own, expected] = ['ours', 'theirs'].map(folder => comparable(messagesIn(root, `${folder}/messages.ndjson`)));
   assert.ok(expected.length > 200);
@@ -292,7 +314,7 @@ test('every scenario that started also ends, however the run ends', { skip: proc
       }, 20);
     } }) }),
     start('  Scenario: s\n    Given it attaches half a character'),
-    start('  Scenario: s\n    Given nothing', {}, { files: { 'features/more.ts': `import { Given } from '@cucumber/cucumber';\nGiven('a {shape}', () => {});` } })
+    start('  Scenario: s\n    Given nothing', {}, { files: { 'features/more.ts': `import { Given } from '@cucumber/cucumber';\nGiven('a {int', () => {});` } })
   ]);
   for (const { root, output } of [stopped, interrupted, cut]) {
     const messages = messagesIn(root);
@@ -311,7 +333,7 @@ test('every scenario that started also ends, however the run ends', { skip: proc
   assert.equal(interrupted.code, 130, interrupted.output);
   assert.deepEqual(only(messagesIn(interrupted.root), 'testRunFinished')[0].success, false);
   assert.equal(invalid.code, 2, invalid.output);
-  assert.match(invalid.output, /there is no parameter type `shape`/);
+  assert.match(invalid.output, /features\/more\.ts: the step `a \{int` is not valid: a `}` is missing/);
   assert.equal(only(messagesIn(invalid.root), 'testRunFinished')[0].success, false, 'the report is complete');
 });
 

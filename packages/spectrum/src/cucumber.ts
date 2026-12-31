@@ -25,10 +25,11 @@ export interface PickleStep {
   id: string;
   text: string;
   type: 'Unknown' | 'Context' | 'Action' | 'Outcome';
-  argument?: { dataTable?: PickleTable; docString?: { content: string; mediaType?: string } };
+  /** `argumentIndex` tells which one is first, if there are both. */
+  argument?: { dataTable?: PickleTable; docString?: { argumentIndex?: number; content: string; mediaType?: string } };
   astNodeIds: string[];
 }
-export interface PickleTable { rows: { cells: { value: string }[] }[] }
+export interface PickleTable { argumentIndex?: number; rows: { cells: { value: string }[] }[] }
 
 /** A scenario as it runs. */
 export interface Pickle {

@@ -392,7 +392,7 @@ impl Config {
         }
         if let Some(cucumber) = &mut config.cucumber {
             if cucumber.import.is_empty() && cucumber.require.is_empty() {
-                cucumber.import.push("features/**/*.{ts,mts,cts,js,mjs,cjs}".into());
+                cucumber.import.push(format!("features/{}", crate::cucumber::STEP_FILES));
             }
             let own = format!("{}/cucumber", crate::compile::PACKAGE);
             config.alias.entry(crate::cucumber::LIBRARY.into()).or_insert(own);

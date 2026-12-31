@@ -20,7 +20,7 @@ use crate::{
     cucumber::{self, Suite},
     discover::{self, Filter},
     global::{Environment, GlobalHooks},
-    hosts::{Event, Hosts, Role},
+    hosts::{Event, Hosts, Role, abort},
     protocol::{Attempt, Command, Deferred, Message, Status, TestCase, TestError},
     report::{self, History, Reporter, Stats, Test},
     reporters::Reporters,
@@ -204,7 +204,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let start_hosts = |role| -> Result<(Hosts, Receiver<Event>)> {
         let (sender, events) = channel();
         let bootstrap = runtime.join("bootstrap.js");
-        let hosts = Hosts::new(role, config.node(), root.clone(), bootstrap, manifest.clone(), sender)?;
+        let hosts = Hosts::new(role, config.node(), root.clone(), bootstrap, manifest.clone(), sender, Arc::clone(&interrupts))?;
         Ok((hosts, events))
     };
     let (mut hosts, events) = start_hosts(Role::Tests)?;
@@ -225,6 +225,9 @@ pub fn run(cli: &Cli) -> Result<i32> {
         }
         environment = outcome.environment;
         deferred = deferred_files(&root, &files, &outcome.deferred)?;
+        if let Some(suite) = &suite {
+            deferred.retain(|&file, _| suite.is_selected(file));
+        }
         global = Some(hooks);
     }
     // They start after the setup and beside the tests, so they cost no time and see its environment.
@@ -382,6 +385,8 @@ impl Runner<'_> {
                             let mut error = error.unwrap_or_default();
                             error.message = format!("The step definitions could not be loaded\n{}", error.message);
                             self.add_error(error);
+                            // Without definitions there is nothing to run once their data arrives.
+                            self.deferred.clear();
                             return Ok(());
                         }
                         Message::Stray { error } => self.add_error(error),
@@ -406,6 +411,7 @@ impl Runner<'_> {
         self.scheduler.use_preparation();
         let suite = self.suite.as_mut().expect("only called for features");
         suite.connect(&self.root, support)?;
+        suite.left_out(&self.root).iter().for_each(|text| self.reporter.notice(text));
         let immediate = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file));
         let cases: Vec<_> = immediate.map(|file| Ok((file, suite.cases(file, self.config)?))).collect::<Result<_>>()?;
         for (file, cases) in cases {
@@ -489,7 +495,9 @@ impl Runner<'_> {
     fn add_tests(&mut self, file: usize, cases: Vec<TestCase>) {
         if self.config.forbid_only {
             for case in cases.iter().filter(|case| case.only) {
-                self.add_error(TestError::new(format!("{}:{}: `.only` is not allowed: {}", self.names[file], case.line, case.titles.join(" › "))));
+                let path = case.detail["path"].as_str().map(|path| Path::new(path).strip_prefix(&self.root).unwrap_or(Path::new(path)).display().to_string());
+                let path = path.unwrap_or_else(|| self.names[file].clone());
+                self.add_error(TestError::new(format!("{path}:{}: `.only` is not allowed: {}", case.line, case.titles.join(" › "))));
             }
         }
         // Tests of a group stay together. Files that are loaded later must not change what a shard gets.
@@ -965,10 +973,7 @@ impl Runner<'_> {
             self.reporter.notice("Stopping. Running tests may finish and clean up. Press Ctrl-C again to stop now.");
         }
         if count > 1 {
-            for host in 0..self.hosts.len() {
-                self.hosts.kill(host);
-            }
-            std::process::exit(130);
+            abort();
         }
     }
 

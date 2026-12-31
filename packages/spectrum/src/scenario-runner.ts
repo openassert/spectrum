@@ -306,6 +306,8 @@ class ScenarioRun {
   private attachments: AttachmentRecord[] = [];
   private world!: object;
   private error: unknown;
+  /** A module that failed to load stays like that for as long as the slot keeps its modules. */
+  private incomplete = false;
   private timedOut = false;
 
   constructor(slot: Slot, config: Config, root: string, scenario: Scenario, retry: number, id: string) {
@@ -332,7 +334,7 @@ class ScenarioRun {
     };
   }
 
-  /** `usable` is false when the slot could not be prepared. What prepares it does not count as time of the scenario. */
+  /** `usable` is false when the slot could not be prepared or lacks a step file. What prepares it does not count as time of the scenario. */
   async run(onStart: () => void): Promise<{ attempt: Attempt; usable: boolean }> {
     const { slot, running, config } = this;
     const { info } = running;
@@ -345,7 +347,6 @@ class ScenarioRun {
       slot.library.prepared = undefined;
     }
     slot.library.told = true;
-    const usable = !problem;
     const startedAt = performance.now();
     const startDate = Date.now();
     onStart();
@@ -372,7 +373,7 @@ class ScenarioRun {
       conclusive: status === Status.UNDEFINED || status === Status.AMBIGUOUS || status === Status.PENDING,
       trace: this.traced ? this.trace : undefined
     };
-    return { attempt, usable };
+    return { attempt, usable: !problem && !this.incomplete };
   }
 
   /** Runs a step, or a hook of the scenario. */
@@ -439,8 +440,16 @@ class ScenarioRun {
     }
     const title = `${keyword}${pickleStep.text}`;
     const label = `${title} (${path}:${line})`;
-    for (const file of new Set(definitions.map(([file]) => file))) {
-      await load(slot, file);
+    try {
+      for (const file of new Set(definitions.map(([file]) => file))) {
+        await load(slot, file);
+      }
+    } catch (error) {
+      this.incomplete = true;
+      this.error = error;
+      const outcome = { result: { ...nothing(Status.FAILED).result, ...details(error) }, error };
+      this.report(label, outcome);
+      return outcome;
     }
     const found = [...new Set(definitions.flatMap(([, key]) => [...library.stepsByKey.get(key) ?? [], ...common.stepsByKey.get(key) ?? []]))];
     if (found.length !== 1) {
@@ -534,17 +543,12 @@ class ScenarioRun {
     const registry = parameterTypes(this.slot.library);
     const expression = (definition.expression ??= expressionOf(pattern, registry)) as CucumberExpression;
     const args = await Promise.all((expression.match(text) ?? []).map(match => match.getValue(this.world)));
-    if (argument?.dataTable) {
-      args.push(new DataTable(argument.dataTable));
-    } else if (argument?.docString) {
-      args.push(argument.docString.content);
-    }
-    return args;
+    return [...args, ...inOrder<unknown>(argument, table => new DataTable(table), ({ content }) => content)];
   }
 
   private suggest(keyword: string, { text, argument }: PickleStep): string {
     const [expression] = new CucumberExpressionGenerator(() => parameterTypes(this.slot.library).parameterTypes).generateExpressions(text);
-    const names = [...expression.parameterNames, ...argument ? [argument.dataTable ? 'table' : 'text'] : []];
+    const names = [...expression.parameterNames, ...inOrder(argument, () => 'table', () => 'text')];
     const name = ['Given', 'When', 'Then'].includes(keyword.trim()) ? keyword.trim() : 'Given';
     return `${name}('${expression.source.replace(/['\\]/g, '\\$&')}', async function (${names.join(', ')}) {\n});`;
   }
@@ -589,6 +593,15 @@ class ScenarioRun {
       this.attachments.push({ body: base64 ? content.toString('base64') : content, base64, mediaType, fileName, at: Date.now() });
     }
   }
+}
+
+/** The table and the text of a step, as they follow each other in the feature. */
+function inOrder<T>(
+  { dataTable, docString }: NonNullable<PickleStep['argument']> = {},
+  ofTable: (table: NonNullable<typeof dataTable>) => T, ofText: (text: NonNullable<typeof docString>) => T
+): T[] {
+  const [table, text] = [dataTable ? [ofTable(dataTable)] : [], docString ? [ofText(docString)] : []];
+  return docString?.argumentIndex === 1 ? [...text, ...table] : [...table, ...text];
 }
 
 /** Copies a hook parameter without parsing the document. */

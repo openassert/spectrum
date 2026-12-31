@@ -26,6 +26,8 @@ use crate::{
 
 /// What project code imports to define steps.
 pub const LIBRARY: &str = "@cucumber/cucumber";
+/// What may define steps in a folder.
+pub const STEP_FILES: &str = "**/*.{ts,mts,cts,js,mjs,cjs}";
 
 /// What the Node side found when it loaded all step definitions once.
 #[derive(Debug, Deserialize)]
@@ -64,12 +66,16 @@ pub struct Suite {
     steps: HashMap<String, Vec<Definition>>,
     always: Vec<String>,
     details: Option<Value>,
+    left_out: Vec<(Definition, String)>,
 }
 
 /// What formatters learn before the first scenario starts.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Overview<'a> {
     support: &'a Option<Value>,
+    /// Definitions that need a parameter type which nobody defined, by position, and the name of that type.
+    left_out: Vec<(usize, &'a str)>,
     /// Those with selected scenarios.
     features: Vec<Contents<'a>>,
     /// In the order of the tests.
@@ -177,6 +183,7 @@ impl Suite {
             steps: HashMap::new(),
             always: vec![],
             details: None,
+            left_out: vec![],
         })
     }
 
@@ -187,6 +194,10 @@ impl Suite {
     /// Features with selected scenarios.
     pub fn files(&self) -> usize {
         self.features.iter().filter(|feature| !feature.selected.is_empty()).count()
+    }
+
+    pub fn is_selected(&self, file: usize) -> bool {
+        !self.features[file].selected.is_empty()
     }
 
     pub fn imports(&self) -> &[String] {
@@ -200,22 +211,35 @@ impl Suite {
 
     /// Finds the definitions for every step.
     pub fn connect(&mut self, root: &Path, support: Support) -> Result<()> {
-        let name = |file: usize| Path::new(&self.imports[file]).strip_prefix(root).unwrap_or(Path::new(&self.imports[file])).display();
-        let explain = |definition: &Definition, problem: &str| anyhow!("{}: the step `{}` is not valid: {problem}", name(definition.file), definition.key);
+        let explain = |definition: &Definition, problem: &str| anyhow!("{}: the step `{}` is not valid: {problem}", self.file_name(root, definition), definition.key);
         let matcher = Matcher::new(support.definitions, &Parameters::new(&support.parameters))
             .map_err(|(definition, problem)| explain(&definition, &problem))?;
         let selected = self.features.iter().flat_map(|feature| feature.selected.iter().map(|&ordinal| &feature.pickles[ordinal]));
         let texts: HashSet<&str> = selected.flat_map(|pickle| pickle.steps.iter().map(|step| step.text.as_str())).collect();
-        self.steps = texts
+        let steps = texts
             .into_par_iter()
             .map(|text| match matcher.find(text) {
                 Ok(found) => Ok((text.to_string(), found.into_iter().cloned().collect())),
                 Err((definition, problem)) => Err(explain(definition, &problem)),
             })
             .collect::<Result<_>>()?;
+        self.steps = steps;
         self.always = support.always.iter().map(|&file| self.imports[file].clone()).collect();
         self.details = support.details;
+        self.left_out = matcher.left_out;
         Ok(())
+    }
+
+    /// Steps that cannot be used, for people to read. That is no problem for as long as no scenario needs them.
+    pub fn left_out(&self, root: &Path) -> Vec<String> {
+        self.left_out.iter().map(|(definition, name)| {
+            format!("{}: the step `{}` is left out, because there is no parameter type `{name}`", self.file_name(root, definition), definition.key)
+        }).collect()
+    }
+
+    fn file_name(&self, root: &Path, definition: &Definition) -> String {
+        let path = Path::new(&self.imports[definition.file]);
+        path.strip_prefix(root).unwrap_or(path).display().to_string()
     }
 
     /// Whether the Node side was asked for what formatters need.
@@ -233,6 +257,7 @@ impl Suite {
         });
         Overview {
             support: &self.details,
+            left_out: self.left_out.iter().map(|(definition, name)| (definition.position, name.as_str())).collect(),
             features: features.map(|Feature { path, source, document, pickles, .. }| Contents { path, source, document, pickles }).collect(),
             scenarios: scenarios.collect(),
         }
@@ -305,10 +330,7 @@ impl Suite {
                     [_] => continue,
                     [] => "has no definition".to_string(),
                     _ => {
-                        let places = found.iter().map(|each| {
-                            let path = Path::new(&self.imports[each.file]);
-                            format!("\n  `{}` in {}", each.key, path.strip_prefix(root).unwrap_or(path).display())
-                        });
+                        let places = found.iter().map(|each| format!("\n  `{}` in {}", each.key, self.file_name(root, each)));
                         format!("matches more than one definition:{}", places.collect::<String>())
                     }
                 };
@@ -374,7 +396,7 @@ impl Pickle {
 /// Feature files and modules with step definitions, in the order of their patterns.
 pub fn files(root: &Path, config: &Config, filters: &[Filter]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let cucumber = config.cucumber.as_ref().expect("only called for features");
-    let mut features = discover::in_order(root, &cucumber.paths)?;
+    let mut features = discover::with_folders(root, &cucumber.paths, "**/*.feature")?;
     if features.is_empty() && !config.pass_with_no_tests {
         bail!("No feature files found for {}", cucumber.paths.join(", "));
     }
@@ -384,7 +406,7 @@ pub fn files(root: &Path, config: &Config, filters: &[Filter]) -> Result<(Vec<Pa
         bail!("No feature file fits {}", given.join(", "));
     }
     let patterns = [cucumber.require.as_slice(), &cucumber.import].concat();
-    let imports = discover::in_order(root, &patterns)?;
+    let imports = discover::with_folders(root, &patterns, STEP_FILES)?;
     if imports.is_empty() {
         bail!("No step definitions found for {}. Set \"import\" or \"require\" in the \"cucumber\" part of the config.", patterns.join(", "));
     }

@@ -16,7 +16,7 @@ import { configureExpect } from './expect.ts';
 import { FixtureStore } from './fixtures.ts';
 import { startGlobalHost } from './global-host.ts';
 import { installHelpers } from './helpers.ts';
-import { configureModules, importFile } from './modules.ts';
+import { configureModules, forgetFailures, importFile } from './modules.ts';
 import type { CompiledModule } from './modules.ts';
 import { collect, FileSuite } from './registry.ts';
 import { startReporterHost } from './reporter-host.ts';
@@ -175,7 +175,7 @@ class Host {
   private file(slot: Slot, path: string, wantLines: boolean): Promise<FileSuite> {
     let loading = slot.files.get(path);
     if (!loading) {
-      const file = new FileSuite(path, wantLines);
+      const file = new FileSuite(path, wantLines, this.config.lines[path]);
       const scope = new Scope(slot, 'spec file', file);
       loading = this.preload().then(() => runInScope(scope, async () => {
         await importFile(path, slot.modules);
@@ -333,6 +333,7 @@ class Host {
   /** After a failure nothing is known about the state left behind, so the slot starts over. */
   private async reset(slot: Slot): Promise<void> {
     await this.stopFixtures(slot);
+    forgetFailures();
     Object.assign(slot, freshState(slot.index, this.config));
   }
 

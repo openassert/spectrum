@@ -22,6 +22,8 @@ import type { SupportDetails } from './scenario-runner.ts';
 /** What the Rust side sends before the first scenario. */
 export interface Overview {
   support: SupportDetails;
+  /** Positions of steps that need a parameter type which nobody defined, and its name. */
+  leftOut: [position: number, type: string][];
   features: { path: string; source: string; document: string; pickles: Pickle[] }[];
   /** In the order of the tests. `definitions` are positions in the list of all steps. */
   scenarios: { pickle: string; definitions: number[][] }[];
@@ -83,14 +85,14 @@ function sourceOf(frame: Definition['frame'], root: string): { uri: string; read
 const referenceTo = (source: ReturnType<typeof sourceOf>) => ({ uri: source.uri, get location() { return { line: source.line }; } });
 
 /** What formatters expect Cucumber to know about the project's steps and hooks. */
-function supportLibrary({ steps, hooks, parameterTypes }: SupportDetails, root: string) {
+function supportLibrary({ steps, hooks, parameterTypes }: SupportDetails, leftOut: Overview['leftOut'], root: string) {
   const registry = registryOf(parameterTypes.map(({ regexps, ...rest }) => ({ ...rest, name: rest.name!, regexp: regexps })));
   const hooksIn = (list: HookList) => hooks.filter(hook => hook.list === list).map(({ id, name, tags, frame, order }) => (
     Object.assign(sourceOf(frame, root), {
       id, name, order, tagExpression: tags, options: { name, tags }, appliesToTestCase: (pickle: Pickle) => applies({ tags }, pickle)
     })
   ));
-  const stepDefinitions = steps.map(({ source, flags, frame, order, code = '' }, position) => {
+  const definitions = steps.map(({ source, flags, frame, order, code = '' }, position) => {
     const pattern = flags === undefined ? source : new RegExp(source, flags);
     let expression: ReturnType<typeof expressionOf> | undefined;
     const body = { toString: () => code };
@@ -99,8 +101,11 @@ function supportLibrary({ steps, hooks, parameterTypes }: SupportDetails, root: 
     return Object.defineProperty(definition, 'expression', { enumerable: true, get: () => (expression ??= expressionOf(pattern, registry)) }) as
       typeof definition & { readonly expression: ReturnType<typeof expressionOf> };
   });
+  const unknown = new Map(leftOut);
   return {
-    stepDefinitions,
+    /** By their position. */
+    definitions,
+    stepDefinitions: definitions.filter((_, position) => !unknown.has(position)),
     beforeTestCaseHookDefinitions: hooksIn('before'),
     afterTestCaseHookDefinitions: hooksIn('after'),
     beforeTestStepHookDefinitions: hooksIn('beforeStep'),
@@ -108,7 +113,7 @@ function supportLibrary({ steps, hooks, parameterTypes }: SupportDetails, root: 
     beforeTestRunHookDefinitions: hooksIn('beforeAll'),
     afterTestRunHookDefinitions: hooksIn('afterAll'),
     parameterTypeRegistry: registry,
-    undefinedParameterTypes: [],
+    undefinedParameterTypes: leftOut.map(([position, name]) => ({ name, expression: steps[position].source })),
     originalCoordinates: { requireModules: [], requirePaths: [], importPaths: [], loaders: [] },
     defaultTimeout: 5000,
     World: undefined as unknown
@@ -275,8 +280,9 @@ export class Formatters {
   }
 
   private async announce(overview: Overview | null, tests: { id: string }[], startedAt: number): Promise<void> {
-    const { support, features, scenarios } = overview ?? { support: { steps: [], hooks: [], parameterTypes: [] }, features: [], scenarios: [] };
-    const library = supportLibrary(support, this.root);
+    const { support, leftOut, features, scenarios } = overview
+      ?? { support: { steps: [], hooks: [], parameterTypes: [] }, leftOut: [], features: [], scenarios: [] };
+    const library = supportLibrary(support, leftOut, this.root);
     const { FormatterBuilder, formatterHelpers } = this.cucumber;
     const collector = new formatterHelpers.EventDataCollector(this.collected);
     for (const format of this.formats) {
@@ -324,7 +330,7 @@ export class Formatters {
   }
 
   /** Steps, hooks and parameter types, in the order in which they were defined. */
-  private describe({ hooks, parameterTypes }: SupportDetails, { stepDefinitions }: Library): void {
+  private describe({ hooks, parameterTypes }: SupportDetails, { stepDefinitions, undefinedParameterTypes }: Library): void {
     const messages = [
       ...parameterTypes.map(({ name, regexps, useForSnippets, preferForRegexpMatch, frame, order }) => ({ order, message: {
         parameterType: {
@@ -343,13 +349,14 @@ export class Formatters {
       } }))
     ];
     messages.sort((a, b) => a.order - b.order).forEach(({ message }) => this.emit(message));
+    undefinedParameterTypes.forEach(undefinedParameterType => this.emit({ undefinedParameterType }));
   }
 
   /** The steps and hooks that a scenario consists of. */
   private assemble(id: string, pickle: Pickle, definitions: number[][], library: Library): Case {
     const hooks = (list: Library['beforeTestCaseHookDefinitions']) => list.filter(hook => hook.appliesToTestCase(pickle)).map(hook => ({ hookId: hook.id }));
     const steps = pickle.steps.map((step, index) => {
-      const found = definitions[index].map(position => library.stepDefinitions[position]);
+      const found = definitions[index].map(position => library.definitions[position]);
       return {
         pickleStepId: step.id,
         stepDefinitionIds: found.map(definition => definition.id),
@@ -371,7 +378,7 @@ export class Formatters {
         step.undefined = pickle.steps[index];
       } else if (found.length > 1 && Number.parseInt(this.cucumber.version) < 13) {
         // Its formatters fail without a message. Later ones tell from the match itself.
-        const places = found.map(position => library.stepDefinitions[position]).map(({ pattern, uri, line }) => `  ${pattern} - ${uri}:${line}`);
+        const places = found.map(position => library.definitions[position]).map(({ pattern, uri, line }) => `  ${pattern} - ${uri}:${line}`);
         step.message = `Multiple step definitions match:\n${places.join('\n')}`;
       }
     }
