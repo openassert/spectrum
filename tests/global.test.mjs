@@ -117,10 +117,10 @@ test('files can wait for data while other tests already run', async t => {
       import type { GlobalConfig } from '@openassert/spectrum';
       export default (config: GlobalConfig) => {
         const prepare = async (name: string, ms: number) => { await sleep(ms); writeFileSync(name + '.json', JSON.stringify([name + ' 1', name + ' 2'])); log(name); };
-        config.defer('data/one*.spec.ts', prepare('one', 200));
-        config.defer([config.rootDir + '/data/two.spec.ts'], prepare('two', 400));
-        config.defer(['data/both.spec.ts'], prepare('three', 300));
-        config.defer(['data/b*.spec.ts'], prepare('four', 250));
+        config.defer('data/one*.spec.ts', prepare('one', 500));
+        config.defer([config.rootDir + '/data/two.spec.ts'], prepare('two', 700));
+        config.defer(['data/both.spec.ts'], prepare('three', 600));
+        config.defer(['data/b*.spec.ts'], prepare('four', 550));
         config.defer('data/broken.spec.ts', sleep(100).then(() => { throw new Error('no data'); }));
         return () => log('returned');
       };`,

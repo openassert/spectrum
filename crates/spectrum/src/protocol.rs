@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{
+    cucumber::{Candidate, Scenario, Support},
+    scheduler::Key,
+};
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Command<'a> {
@@ -12,6 +17,14 @@ pub enum Command<'a> {
     Load { run: Option<u64>, file: usize, path: &'a str, slot: usize },
     /// Run tests of one file, in order, on one slot.
     Run { run: u64, file: usize, path: &'a str, slot: usize, tests: &'a [usize], retry: u32, serial: bool },
+    /// Load all modules with step definitions once and report what they define.
+    Support { files: &'a [String] },
+    /// Load hooks and run those that every slot needs once, before it gets its first scenario.
+    Prepare { slot: usize, always: &'a [String] },
+    /// Run a scenario on one slot.
+    Scenario { run: u64, ordinal: usize, slot: usize, retry: u32, scenario: Scenario<'a> },
+    /// Ask the project's own rule which scenarios may start beside those that are running.
+    MayStart { candidates: Vec<Candidate<'a>>, running: Vec<Candidate<'a>>, room: usize },
     /// Tear down slots and exit.
     Exit,
     /// Run the project's global setup.
@@ -90,6 +103,12 @@ pub struct Attempt {
     pub attachments: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_status: Option<Status>,
+    /// Another attempt could not end differently.
+    #[serde(default, skip_serializing)]
+    pub conclusive: bool,
+    /// What happened in each step, for formatters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -114,8 +133,28 @@ pub struct Deferred {
 pub enum Message {
     Hello { token: String, host: usize, epoch: u64 },
     Loaded { run: Option<u64>, file: usize, tests: Vec<TestCase>, error: Option<TestError> },
+    Support { support: Option<Support>, error: Option<TestError> },
+    /// The slot can run scenarios. If something went wrong, its next scenario tells.
+    Prepared { slot: usize },
+    /// Which candidates may start, and which not. Others were not needed.
+    Decided {
+        #[serde(default)]
+        allowed: Vec<Key>,
+        #[serde(default)]
+        refused: Vec<Key>,
+        error: Option<TestError>,
+    },
     /// Only sent when there are reporters.
-    Started { run: u64, ordinal: usize, worker: usize, started_at: f64 },
+    Started {
+        run: u64,
+        ordinal: usize,
+        worker: usize,
+        started_at: f64,
+        /// Of this attempt, for formatters.
+        id: Option<String>,
+    },
+    /// Hooks that ran once for a slot, for formatters.
+    RunHooks { hooks: Value },
     Result { run: u64, ordinal: usize, attempt: Attempt },
     Done { run: u64 },
     /// The backend answered with an overload status.
@@ -133,6 +172,9 @@ pub enum Message {
         deferred: Vec<Deferred>,
         /// The status that reporters settled on.
         status: Option<String>,
+        /// What reporters answer: `load`, `settle` or `end`.
+        #[serde(default)]
+        to: String,
     },
     /// What deferred files were waiting for is there, or will never come.
     Ready { id: usize, error: Option<TestError> },

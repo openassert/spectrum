@@ -1,12 +1,12 @@
 // Runs the project's global setup and teardown. A hook file either exports a function, or it is a
 // plain script that does its work while it loads and is done when nothing is left to wait for.
-import { pathToFileURL } from 'node:url';
 
 import { startClock } from './clock.ts';
-import { connectToParent } from './connection.ts';
+import { connectToParent, ignoreSignals } from './connection.ts';
 import type { Config } from './context.ts';
 import { reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
+import { importFile } from './modules.ts';
 
 /** What a global setup or teardown function receives. */
 export interface GlobalConfig {
@@ -15,6 +15,8 @@ export interface GlobalConfig {
   /** Which tests were asked for, so that a setup can prepare only what they need. */
   grep: RegExp | undefined;
   grepInvert: RegExp | undefined;
+  /** Absolute paths of all spec files that were found, or of those that the command line names. */
+  files: string[];
   /** The one implicit project, for hooks that were written for Playwright. */
   projects: { name: string; use: Record<string, unknown> }[];
   /**
@@ -30,7 +32,7 @@ interface Command { t: 'setup' | 'teardown' }
 const EXIT = new Error('process.exit() was called');
 
 export function startGlobalHost({ root, config }: { root: string; config: Config }): void {
-  const { globalSetup, globalTeardown, use, grep, grepInvert } = config;
+  const { globalSetup, globalTeardown, use, grep, grepInvert, files } = config;
   const connection = connectToParent<Command>(command => {
     void (command.t === 'setup' ? setUp() : tearDown());
   });
@@ -40,6 +42,7 @@ export function startGlobalHost({ root, config }: { root: string; config: Config
     use,
     grep: grep ? new RegExp(grep) : undefined,
     grepInvert: grepInvert ? new RegExp(grepInvert) : undefined,
+    files,
     projects: [{ name: '', use }],
     defer(files, until) {
       if (!running) {
@@ -77,7 +80,7 @@ export function startGlobalHost({ root, config }: { root: string; config: Config
     throw EXIT;
   }) as typeof process.exit;
   // The parent decides when to stop, so that hooks can finish.
-  process.on('SIGINT', () => {});
+  ignoreSignals();
   startClock();
 
   /** Waits for a hook. Our own socket does not count as work that is left to wait for. */
@@ -118,7 +121,7 @@ export function startGlobalHost({ root, config }: { root: string; config: Config
 
   async function runFile(path: string, onResult: (result: unknown) => void): Promise<{ script: boolean }> {
     process.argv[1] = path;
-    const { default: hook } = await import(pathToFileURL(path).href) as { default?: unknown };
+    const { default: hook } = await importFile(path) as { default?: unknown };
     if (typeof hook !== 'function') {
       return { script: true };
     }

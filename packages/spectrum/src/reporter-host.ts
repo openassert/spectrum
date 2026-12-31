@@ -1,11 +1,13 @@
 // Runs the project's reporters in a process of their own and feeds them what the Rust side sees.
 import { relative } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
-import { connectToParent } from './connection.ts';
+import { connectToParent, ignoreSignals } from './connection.ts';
 import type { Config } from './context.ts';
+import type { RunHookRecord } from './cucumber.ts';
 import { reportError } from './errors.ts';
 import type { ReportedError } from './errors.ts';
+import type { Formatters, Overview } from './formatters.ts';
+import { importFile } from './modules.ts';
 import type {
   FullConfig, FullProject, FullResult, Location, Reporter, Suite, TestCase, TestError, TestResult, TestStep
 } from './reporter-types.ts';
@@ -14,13 +16,17 @@ import type { TestDetail } from './registry.ts';
 
 interface PlannedTest { file: string; title: string; line: number; tags: string[]; retries: number; skip: boolean; detail: TestDetail }
 type Command =
-  | { t: 'begin'; tests: PlannedTest[] }
-  | { t: 'start'; test: number; retry: number; worker: number; startedAt: number }
-  | { t: 'result'; test: number; retry: number; attempt: Attempt }
+  | { t: 'begin'; tests: PlannedTest[]; overview: Overview | null; startedAt: number }
+  | { t: 'start'; test: number; retry: number; worker: number; startedAt: number; id?: string }
+  | { t: 'result'; test: number; retry: number; attempt: Attempt; retrying: boolean }
+  | { t: 'runHooks'; hooks: RunHookRecord[] }
   | { t: 'unreached'; test: number; retry: number }
   | { t: 'error'; error: ReportedError }
   | { t: 'settle' }
   | { t: 'end'; status: FullResult['status']; startedAt: number; duration: number };
+
+/** Milliseconds that formatters have for work that they do not wait for. */
+const IDLE_LIMIT = 30_000;
 
 class SuiteNode implements Suite {
   readonly suites: SuiteNode[] = [];
@@ -88,7 +94,7 @@ class TestNode implements TestCase {
   constructor({ file, title, line, tags, retries, skip, detail }: PlannedTest, parent: SuiteNode) {
     this.id = detail.id;
     this.title = title;
-    this.location = { file, line, column: detail.column };
+    this.location = { file: detail.path ?? file, line, column: detail.column };
     this.parent = parent;
     this.tags = tags;
     this.retries = retries;
@@ -147,6 +153,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   const connection = connectToParent<Command>(command => queue.push(command) && work());
   const queue: Command[] = [];
   const reporters: Reporter[] = [];
+  let formatters: Formatters | undefined;
   /** Promises that reporters returned from events which nobody waits for. */
   const pending = new Set<Promise<unknown>>();
   const project: FullProject = {
@@ -170,12 +177,12 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
     version: config.version,
     workers: config.concurrency,
     fullyParallel: true,
-    forbidOnly: false,
+    forbidOnly: config.forbidOnly,
     globalTimeout: 0,
     globalSetup: config.globalSetup,
     globalTeardown: config.globalTeardown,
     maxFailures: 0,
-    shard: null,
+    shard: config.shard,
     webServer: null,
     grep: project.grep,
     grepInvert: project.grepInvert,
@@ -188,6 +195,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   let tests: TestNode[] = [];
   const open = new Map<TestNode, TestResult>();
   let loaded = false;
+  let broken = false;
   let working = false;
   /** Events of tests that ran before all spec files were loaded. */
   let early: Command[] | undefined = [];
@@ -199,7 +207,7 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   process.on('uncaughtException', complain);
   process.on('unhandledRejection', complain);
   // The parent decides when to stop, so that reporters can finish.
-  process.on('SIGINT', () => {});
+  ignoreSignals();
 
   /** One failing reporter neither stops the others nor the run. */
   function emit(call: (reporter: Reporter) => unknown): Promise<unknown>[] {
@@ -212,12 +220,17 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   }
 
   async function load(): Promise<void> {
+    if (config.cucumber?.format.length) {
+      const { Formatters } = await import('./formatters.ts');
+      formatters = new Formatters(root, config, complain);
+      formatters.prepare();
+    }
     for (const path of config.preload) {
-      await import(pathToFileURL(path).href);
+      await importFile(path);
     }
     for (const { name, path, options } of config.reporter) {
       try {
-        let { default: Class } = await import(pathToFileURL(path).href) as { default?: any };
+        let { default: Class } = await importFile(path) as { default?: any };
         Class = Class?.default ?? Class;
         if (typeof Class !== 'function') {
           throw new Error('It has no class as its default export');
@@ -228,14 +241,16 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
         throw Object.assign(new Error(`Reporter ${name} could not be loaded\n${reported.message}`), { stack: (error as Error)?.stack });
       }
     }
+    await formatters?.load();
   }
 
   function begin(planned: PlannedTest[]): void {
+    fullConfig.metadata.actualWorkers = Math.min(config.concurrency, planned.filter(({ skip }) => !skip).length);
     tests = planned.map(test => {
       const place = { file: test.file, line: 0, column: 0 };
       const file = projectSuite.child('file', relative(testDir, test.file).replaceAll('\\', '/'), place);
-      const parent = test.detail.suites.reduce((node, { title, line, column }) => (
-        node.child('describe', title, { file: test.file, line, column })
+      const parent = test.detail.suites.reduce((node, { title, path, line, column }) => (
+        node.child('describe', title, { file: path ?? test.file, line, column })
       ), file);
       return new TestNode(test, parent);
     });
@@ -321,7 +336,12 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
   async function end({ status, startedAt, duration }: Extract<Command, { t: 'end' }>): Promise<FullResult['status']> {
     if (status !== 'interrupted') {
       // For example tests that shared a process with one that kept crashing.
-      tests.filter(({ results }) => results.length === 0).forEach(test => skipped(test));
+      tests.forEach((test, index) => {
+        if (test.results.length === 0) {
+          skipped(test);
+          formatters?.skipped(index);
+        }
+      });
     }
     await settle();
     const result: FullResult = { status, startTime: new Date(startedAt), duration };
@@ -345,14 +365,20 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
     switch (command.t) {
       case 'begin':
         begin(command.tests);
+        await formatters?.begin(command.overview, command.tests.map(({ detail }) => detail), command.startedAt);
         queue.unshift(...early ?? []);
         early = undefined;
         break;
       case 'start':
         start(tests[command.test], command.retry, command.worker, command.startedAt);
+        formatters?.started(command.test, command.worker, command.startedAt, command.id);
         break;
       case 'result':
         finish(tests[command.test], command.retry, command.attempt);
+        formatters?.finished(command.test, command.attempt, command.retrying);
+        break;
+      case 'runHooks':
+        formatters?.runHooks(command.hooks);
         break;
       case 'unreached':
         skipped(tests[command.test], command.retry);
@@ -364,21 +390,43 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
       }
       case 'settle':
         await settle();
-        connection.send({ t: 'finished', errors: [] });
+        connection.send({ t: 'finished', to: 'settle', errors: [] });
         break;
       default: {
         let { status } = command;
+        let errors: ReportedError[] = [];
         try {
           status = await end(command);
+          if (formatters) {
+            await untilIdle(formatters.end(status === 'passed'));
+            errors = formatters.report();
+          }
+          await Promise.all([process.stdout, process.stderr].map(stream => new Promise(done => stream.write('', done))));
         } finally {
-          connection.send({ t: 'finished', errors: [], status });
+          connection.send({ t: 'finished', to: 'end', errors, status });
         }
       }
     }
   }
 
+  /** Cucumber's process ends when nothing is left to do, so formatters may leave work behind that they do not wait for. */
+  async function untilIdle(work: Promise<void>): Promise<void> {
+    const { promise: idle, resolve: finish } = Promise.withResolvers<void>();
+    process.once('beforeExit', finish);
+    connection.socket.unref();
+    // What is left behind may also never end, such as an open connection.
+    void work.then(() => setTimeout(finish, IDLE_LIMIT).unref());
+    await idle;
+    connection.socket.ref();
+  }
+
   /** Reporters see one event after the other, and none before all of them are loaded. */
   async function work(): Promise<void> {
+    if (broken) {
+      // The parent knows why, but it may still ask before it has read that.
+      queue.splice(0).filter(({ t }) => t === 'settle' || t === 'end').forEach(({ t }) => connection.send({ t: 'finished', to: t, errors: [] }));
+      return;
+    }
     if (working || !loaded) {
       return;
     }
@@ -391,7 +439,11 @@ export function startReporterHost({ root, config }: { root: string; config: Conf
 
   load().then(() => {
     loaded = true;
-    connection.send({ t: 'finished', errors: [] });
+    connection.send({ t: 'finished', to: 'load', errors: [] });
     return work();
-  }, error => connection.send({ t: 'finished', errors: [reportError(error)] }));
+  }, error => {
+    broken = true;
+    connection.send({ t: 'finished', to: 'load', errors: [reportError(error)] });
+    return work();
+  });
 }

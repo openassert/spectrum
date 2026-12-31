@@ -7,7 +7,7 @@ export const mergeTests = merge;
 export const request = { newContext };
 export { expect } from './expect.ts';
 
-export type { RequestContext as APIRequestContext, ApiResponse as APIResponse, ContextOptions, RequestOptions } from './request.ts';
+export type { RequestContext as APIRequestContext, ApiResponse as APIResponse, ContextOptions, RequestOptions, StorageState } from './request.ts';
 export type { GlobalConfig } from './global-host.ts';
 export type {
   FullConfig, FullProject, FullResult, Location, Reporter, Suite, TestCase, TestError, TestResult, TestStep

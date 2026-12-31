@@ -139,3 +139,38 @@ test('concurrency drops while the backend is overloaded', async t => {
   assert.equal(fixed.report.stats.backoffs, 0);
   assert.ok(withBackoff < rejected * 0.8, `${withBackoff} rejected with backoff, ${rejected} without`);
 });
+
+test('contexts can hand over their cookies', async t => {
+  const url = await backend(t, (request, response) => {
+    response.setHeader('set-cookie', ['a=1; Path=/', 'b=2; Path=/; HttpOnly; SameSite=Strict; Max-Age=60']);
+    response.end(JSON.stringify({ cookie: request.headers.cookie ?? '' }));
+  });
+  const { hostname } = new URL(url);
+  const root = project(t, {
+    'a.spec.ts': `
+      import { test, expect, request as api } from '@openassert/spectrum';
+      const state = { cookies: [{ name: 'own', value: 'x', domain: '${hostname}', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' as const }], origins: [{ origin: 'https://a.test', localStorage: [{ name: 'k', value: 'v' }] }] };
+      test('saves and restores', async ({ request }, info) => {
+        await request.get('/');
+        const saved = await request.storageState({ path: info.outputPath('state.json') });
+        expect(saved.cookies).toEqual([
+          { name: 'a', value: '1', domain: '${hostname}', path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' },
+          { name: 'b', value: '2', domain: '${hostname}', path: '/', expires: expect.any(Number), httpOnly: true, secure: false, sameSite: 'Strict' }
+        ]);
+        expect(saved.cookies[1].expires).toBeGreaterThan(Date.now() / 1000);
+        for (const storageState of [saved, info.outputPath('state.json')]) {
+          const other = await api.newContext({ baseURL: '${url}', storageState });
+          expect((await (await other.get('/')).json()).cookie).toBe('a=1; b=2');
+        }
+      });
+      test.describe('option', () => {
+        test.use({ storageState: state });
+        test('applies to the request fixture', async ({ request }) => {
+          expect((await (await request.get('/')).json()).cookie).toBe('own=x');
+          expect((await request.storageState()).origins).toEqual(state.origins);
+        });
+      });`
+  }, { use: { baseURL: url } });
+  const { code, output } = await run(root);
+  assert.equal(code, 0, output);
+});

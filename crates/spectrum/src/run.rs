@@ -15,22 +15,34 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::{
-    compile::{Compiler, Module, PACKAGE},
+    compile::{Compiler, Module, Origin, PACKAGE},
     config::{Cli, Config},
-    discover,
+    cucumber::{self, Suite},
+    discover::{self, Filter},
     global::{Environment, GlobalHooks},
-    hosts::{Event, Hosts, Role},
+    hosts::{Event, Hosts, Role, abort},
     protocol::{Attempt, Command, Deferred, Message, Status, TestCase, TestError},
     report::{self, History, Reporter, Stats, Test},
     reporters::Reporters,
-    scheduler::{Lane, Scheduler, Unit},
+    scheduler::{Key, Lane, Scheduler, Unit},
 };
 
 const TICK: Duration = Duration::from_millis(100);
+/// How many tests start before a short pause. Without it, hundreds of first requests reach the backend at the
+/// same instant, and the system it runs on may refuse connections that it has no time to accept.
+const BURST: usize = 64;
+const BURST_PAUSE: Duration = Duration::from_millis(5);
 /// A test that was running in this many crashed processes is taken to be the cause.
 const MAX_CRASHES: usize = 2;
 const MAX_REPLACEMENTS: usize = 20;
 const EXIT_GRACE: Duration = Duration::from_secs(30);
+/// Signals to stop that arrive within this time belong together.
+const SAME_REQUEST: Duration = Duration::from_secs(1);
+
+/// The process that answers for the project's own rule about what may run at the same time.
+const RULE_HOST: usize = 0;
+/// How many scenarios it is asked about at once.
+const CANDIDATES: usize = 64;
 
 /// Everything a Node process needs, written once per run.
 #[derive(Serialize)]
@@ -40,6 +52,8 @@ struct Manifest<'a> {
     config: &'a Config,
     globals: &'a std::collections::BTreeSet<String>,
     modules: &'a BTreeMap<PathBuf, Module>,
+    /// The file with what leads back to the sources.
+    maps: &'a Path,
 }
 
 struct Runner<'a> {
@@ -67,15 +81,42 @@ struct Runner<'a> {
     reporters: Option<Reporters>,
     /// Files that are being loaded while tests already run.
     loading: usize,
+    /// Only for Cucumber features.
+    suite: Option<Suite>,
+    root: PathBuf,
+    /// Set when a rule of the project decides what may start.
+    rule: Option<Rule>,
+    /// A test failed for good, and that is enough.
+    stopped: bool,
     started: Instant,
+}
+
+#[derive(Default)]
+struct Rule {
+    /// It has not answered yet.
+    asked: bool,
+    /// Scenarios it knows already.
+    known: HashSet<Key>,
+    warned: bool,
 }
 
 pub fn run(cli: &Cli) -> Result<i32> {
     let started = Instant::now();
     let started_at = SystemTime::now();
     let (root, mut config) = Config::load(cli)?;
-    let files = discover::spec_files(&config, &cli.filters)?;
-    if files.is_empty() {
+    let filters: Vec<Filter> = cli.filters.iter().map(|text| Filter::parse(&root, text)).collect();
+    let (files, imports) = if config.cucumber.is_some() {
+        cucumber::files(&root, &config, &filters)?
+    } else {
+        let mut lines = BTreeMap::new();
+        let files = discover::spec_files(&config, &filters, &mut lines)?;
+        config.lines = lines;
+        (files, vec![])
+    };
+    if config.global_setup.is_some() {
+        config.files.clone_from(&files);
+    }
+    if files.is_empty() && !config.pass_with_no_tests {
         bail!("No spec files found in {}", config.test_dir.display());
     }
 
@@ -91,8 +132,22 @@ pub fn run(cli: &Cli) -> Result<i32> {
             .entry(&reporter.name)
             .with_context(|| format!("Reporter {} is neither a file nor an installed package", reporter.name))?;
     }
+    let mut reporter_files: Vec<PathBuf> = config.reporter.iter().map(|reporter| reporter.path.clone()).collect();
+    if let Some(cucumber) = &mut config.cucumber {
+        if cli.list {
+            cucumber.format.clear();
+        }
+        for format in &mut cucumber.format {
+            format.path = compiler.entry(&format.name);
+            reporter_files.extend(format.path.clone());
+        }
+        if let Some(name) = cucumber.format_options.as_str().filter(|_| !cucumber.format.is_empty()) {
+            let path = compiler.entry(name).with_context(|| format!("formatOptions {name} is neither a file nor an installed package"))?;
+            cucumber.format_options = path.to_string_lossy().into();
+            reporter_files.push(path);
+        }
+    }
     let config = config;
-    let reporter_files: Vec<PathBuf> = config.reporter.iter().map(|reporter| reporter.path.clone()).collect();
     // Listing only loads spec files. Nobody expects it to create users or start servers.
     let global_files: Vec<PathBuf> = [&config.global_setup, &config.global_teardown]
         .into_iter()
@@ -101,7 +156,13 @@ pub fn run(cli: &Cli) -> Result<i32> {
         .cloned()
         .collect();
     let included = discover::find(&root, &config.include)?;
-    let graph = compiler.graph(&[files.as_slice(), &global_files, &included, &config.preload, &reporter_files].concat());
+    let entries = if config.cucumber.is_some() { &imports } else { &files };
+    let entries = [entries.as_slice(), &global_files, &included, &config.preload, &reporter_files].concat();
+    let (graph, suite) = rayon::join(
+        || compiler.graph(&entries),
+        || config.cucumber.is_some().then(|| Suite::load(&root, &config, &files, &imports, &filters)).transpose(),
+    );
+    let suite = suite?;
     if !graph.errors.is_empty() {
         for error in &graph.errors {
             eprintln!("{error}\n");
@@ -112,29 +173,42 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let work = cache_dir(&root);
     std::fs::create_dir_all(&work)?;
     let manifest = work.join(format!("manifest-{}.json", std::process::id()));
-    let _cleanup = RemoveOnDrop(manifest.clone());
+    let maps = manifest.with_extension("maps.json");
+    let _cleanup = [RemoveOnDrop(manifest.clone()), RemoveOnDrop(maps.clone())];
     let content = Manifest {
         root: &root,
         config: &config,
         globals: &graph.globals,
         modules: &graph.modules,
+        maps: &maps,
     };
-    std::fs::write(&manifest, serde_json::to_vec(&content)?).context("Cannot write the manifest")?;
+    let sources: BTreeMap<&PathBuf, &Origin> = graph.modules.iter().map(|(path, module)| (path, &module.origin)).collect();
+    let (written, maps_written) = rayon::join(
+        || std::fs::write(&manifest, serde_json::to_vec(&content)?),
+        || std::fs::write(&maps, serde_json::to_vec(&sources)?),
+    );
+    written.and(maps_written).context("Cannot write the manifest")?;
+    drop(graph);
 
     let interrupts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&interrupts);
+    let mut last: Option<Instant> = None;
     ctrlc::set_handler(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
+        // Whoever stops a whole group of processes may well signal this one twice, which is not a second request.
+        if last.is_none_or(|last| last.elapsed() > SAME_REQUEST) {
+            last = Some(Instant::now());
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
     })?;
 
     let start_hosts = |role| -> Result<(Hosts, Receiver<Event>)> {
         let (sender, events) = channel();
         let bootstrap = runtime.join("bootstrap.js");
-        let hosts = Hosts::new(role, config.node(), root.clone(), bootstrap, manifest.clone(), sender)?;
+        let hosts = Hosts::new(role, config.node(), root.clone(), bootstrap, manifest.clone(), sender, Arc::clone(&interrupts))?;
         Ok((hosts, events))
     };
     let (mut hosts, events) = start_hosts(Role::Tests)?;
-    let mut reporter = Reporter::new(cli.verbose, config.quiet);
+    let mut reporter = Reporter::new(cli.verbose, config.quiet, config.print_output);
     let compile_ms = started.elapsed().as_millis() as u64;
     let mut global = None;
     let mut deferred = BTreeMap::new();
@@ -151,13 +225,19 @@ pub fn run(cli: &Cli) -> Result<i32> {
         }
         environment = outcome.environment;
         deferred = deferred_files(&root, &files, &outcome.deferred)?;
+        if let Some(suite) = &suite {
+            deferred.retain(|&file, _| suite.is_selected(file));
+        }
         global = Some(hooks);
     }
     // They start after the setup and beside the tests, so they cost no time and see its environment.
     let mut reporters = None;
-    if !config.reporter.is_empty() {
+    if !reporter_files.is_empty() || config.cucumber.as_ref().is_some_and(|cucumber| !cucumber.format.is_empty()) {
         let (mut reporter_hosts, reporter_events) = start_hosts(Role::Reporters)?;
         reporter_hosts.set_environment(environment.clone());
+        if config.quiet {
+            reporter_hosts.write_directly();
+        }
         reporters = Some(Reporters::start(reporter_hosts, reporter_events, Arc::clone(&interrupts))?);
     }
     hosts.set_environment(environment);
@@ -178,8 +258,8 @@ pub fn run(cli: &Cli) -> Result<i32> {
         scheduler,
         reporter,
         stats: Stats {
-            files: files.len(),
-            processes: config.process_count(files.len()),
+            files: suite.as_ref().map_or(files.len(), Suite::files),
+            processes: config.process_count(suite.as_ref().map_or(files.len(), Suite::selected)),
             concurrency: config.concurrency,
             compile_ms,
             setup_ms: if global.is_some() { setup_ms } else { 0 },
@@ -197,6 +277,10 @@ pub fn run(cli: &Cli) -> Result<i32> {
         only: false,
         reporters,
         loading: 0,
+        suite,
+        root: root.clone(),
+        rule: None,
+        stopped: false,
         started,
     };
     if cli.list {
@@ -204,14 +288,21 @@ pub fn run(cli: &Cli) -> Result<i32> {
         for test in &runner.tests {
             println!("{}", test.name);
         }
-        println!("{} tests in {} files", runner.tests.len(), runner.paths.len());
+        println!("{} tests in {} files", runner.tests.len(), runner.stats.files);
+        if let Some(suite) = runner.suite.as_ref().filter(|_| runner.errors.is_empty()) {
+            runner.errors.extend(suite.problems(&root));
+        }
         for error in &runner.errors {
             runner.reporter.error(error);
+        }
+        if let Some(path) = &cli.json {
+            runner.write_json(path)?;
         }
         if config.global_setup.is_some() && !runner.errors.is_empty() {
             runner.reporter.notice("--list does not run the global setup, so files that need its data cannot load.");
         }
-        return Ok(i32::from(!runner.errors.is_empty()));
+        let nothing = runner.tests.is_empty() && !config.pass_with_no_tests;
+        return Ok(i32::from(nothing || !runner.errors.is_empty()));
     }
 
     // Whatever happens to the tests, what the setup created must be cleaned up.
@@ -270,8 +361,70 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// Loads all step definitions, and finds those that the scenarios need.
+    fn collect_scenarios(&mut self) -> Result<()> {
+        self.start_hosts()?;
+        // All processes load them, so that each is warm when its first scenario arrives. The first answer is enough.
+        let support = loop {
+            if self.interrupts.load(Ordering::SeqCst) > 0 {
+                self.interrupted = true;
+                return Ok(());
+            }
+            let suite = self.suite.as_ref().expect("only called for features");
+            match self.events.recv_timeout(TICK) {
+                Ok(Event::Connected { host, epoch, stream }) if self.hosts.is_current(host, epoch) => {
+                    self.hosts.connected(host, stream);
+                    self.scheduler.host_ready(host);
+                    self.hosts.send(host, &Command::Support { files: suite.imports() });
+                }
+                Ok(Event::Message { host, message, .. }) => {
+                    self.hosts.seen(host);
+                    match message {
+                        Message::Support { support: Some(support), .. } => break support,
+                        Message::Support { error, .. } => {
+                            let mut error = error.unwrap_or_default();
+                            error.message = format!("The step definitions could not be loaded\n{}", error.message);
+                            self.add_error(error);
+                            // Without definitions there is nothing to run once their data arrives.
+                            self.deferred.clear();
+                            return Ok(());
+                        }
+                        Message::Stray { error } => self.add_error(error),
+                        _ => {}
+                    }
+                }
+                Ok(Event::Gone { host, epoch }) if self.hosts.is_current(host, epoch) => {
+                    let status = self.hosts.reap(host);
+                    bail!("A Node process stopped while loading step definitions ({status})\n{}", self.hosts.output(host));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("Lost all Node processes"),
+            }
+            if let Some(host) = (0..self.hosts.len()).find(|&host| self.hosts.silent_for(host) > Duration::from_millis(self.config.hang_timeout)) {
+                bail!("A Node process stopped responding while loading step definitions\n{}", self.hosts.output(host));
+            }
+        };
+        if support.ruled {
+            self.rule = Some(Rule::default());
+            self.scheduler.use_rule();
+        }
+        self.scheduler.use_preparation();
+        let suite = self.suite.as_mut().expect("only called for features");
+        suite.connect(&self.root, support)?;
+        suite.left_out(&self.root).iter().for_each(|text| self.reporter.notice(text));
+        let immediate = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file));
+        let cases: Vec<_> = immediate.map(|file| Ok((file, suite.cases(file, self.config)?))).collect::<Result<_>>()?;
+        for (file, cases) in cases {
+            self.add_tests(file, cases);
+        }
+        Ok(())
+    }
+
     /// Loads every spec file once.
     fn collect(&mut self) -> Result<()> {
+        if self.suite.is_some() {
+            return self.collect_scenarios();
+        }
         self.start_hosts()?;
         let hosts = self.hosts.len();
         let immediate: Vec<usize> = (0..self.paths.len()).filter(|file| !self.deferred.contains_key(file)).collect();
@@ -332,11 +485,34 @@ impl Runner<'_> {
         for (file, cases) in results {
             self.add_tests(file, cases);
         }
+        if self.only && self.config.forbid_only {
+            // What is left out may be broken, so the others do not even start.
+            bail!("`.only` is not allowed in this run, because it leaves out all other tests");
+        }
         Ok(())
     }
 
     fn add_tests(&mut self, file: usize, cases: Vec<TestCase>) {
+        if self.config.forbid_only {
+            for case in cases.iter().filter(|case| case.only) {
+                let path = case.detail["path"].as_str().map(|path| Path::new(path).strip_prefix(&self.root).unwrap_or(Path::new(path)).display().to_string());
+                let path = path.unwrap_or_else(|| self.names[file].clone());
+                self.add_error(TestError::new(format!("{path}:{}: `.only` is not allowed: {}", case.line, case.titles.join(" › "))));
+            }
+        }
+        // Tests of a group stay together. Files that are loaded later must not change what a shard gets.
+        let mut groups: HashMap<usize, usize> = HashMap::new();
+        let mut next = file;
         for case in cases.into_iter().filter(|case| !self.only || case.only) {
+            let position = case.group.and_then(|group| groups.get(&group).copied()).unwrap_or(next);
+            next += usize::from(position == next);
+            if let Some(group) = case.group {
+                groups.insert(group, position);
+            }
+            // Scenarios are dealt out before this.
+            if self.suite.is_none() && self.config.shard.is_some_and(|shard| !shard.takes(position)) {
+                continue;
+            }
             let name = format!("{} › {}", self.names[file], case.titles.join(" › "));
             self.index.insert((file, case.ordinal), self.tests.len());
             self.tests.push(Test { file, case, name, attempts: vec![] });
@@ -349,9 +525,12 @@ impl Runner<'_> {
 
         while !self.scheduler.is_idle() || !self.deferred.is_empty() {
             self.interrupt();
-            self.release_deferred();
+            self.release_deferred(history)?;
             self.announce_tests();
-            while let Some(next) = self.scheduler.next() {
+            let mut started = self.prepare_slots();
+            self.ask_rule();
+            while started < BURST && let Some(next) = self.scheduler.next() {
+                started += 1;
                 if self.stats.first_test_ms == 0 {
                     self.stats.first_test_ms = self.started.elapsed().as_millis() as u64;
                 }
@@ -360,7 +539,11 @@ impl Runner<'_> {
                 }
                 let (run, file, slot) = (next.run, next.unit.file, next.slot);
                 let path = &self.paths[file];
-                let command = if next.unit.tests.is_empty() {
+                let command = if let Some(suite) = &self.suite {
+                    let (ordinal, retry) = (next.unit.tests[0], next.unit.retry);
+                    let retries = self.retries(self.index[&(file, ordinal)]);
+                    Command::Scenario { run, ordinal, slot, retry, scenario: suite.scenario(file, ordinal, retries) }
+                } else if next.unit.tests.is_empty() {
                     Command::Load { run: Some(run), file, path, slot }
                 } else {
                     let Unit { tests, retry, serial, .. } = &next.unit;
@@ -368,7 +551,10 @@ impl Runner<'_> {
                 };
                 self.hosts.send(next.host, &command);
             }
-            match self.events.recv_timeout(TICK) {
+            if started == BURST {
+                std::thread::sleep(BURST_PAUSE);
+            }
+            match self.events.recv_timeout(if started == BURST { Duration::ZERO } else { TICK }) {
                 Ok(event) => {
                     self.handle(event, history)?;
                     // Take everything that is ready before scheduling again.
@@ -386,9 +572,31 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// Returns how many slots begin to prepare themselves.
+    fn prepare_slots(&mut self) -> usize {
+        let Some(suite) = &self.suite else { return 0 };
+        let slots = self.scheduler.start_preparing(BURST);
+        for &(host, slot) in &slots {
+            self.hosts.send(host, &Command::Prepare { slot, always: suite.always() });
+        }
+        slots.len()
+    }
+
+    fn ask_rule(&mut self) {
+        let (Some(rule), Some(suite)) = (self.rule.as_mut().filter(|rule| !rule.asked), &self.suite) else { return };
+        let (open, room) = self.scheduler.undecided(CANDIDATES, Instant::now());
+        if open.is_empty() || !self.hosts.is_connected(RULE_HOST) {
+            return;
+        }
+        let mut describe = |keys: Vec<Key>| keys.into_iter().map(|key| suite.candidate(key, !rule.known.insert(key))).collect();
+        let (candidates, running) = (describe(open), describe(self.scheduler.started()));
+        self.hosts.send(RULE_HOST, &Command::MayStart { candidates, running, room });
+        rule.asked = true;
+    }
+
     /// Loads files whose data has arrived. Loading is work for a free slot, like a test.
-    fn release_deferred(&mut self) {
-        let Some(global) = self.global.as_mut().filter(|_| !self.deferred.is_empty()) else { return };
+    fn release_deferred(&mut self, history: &History) -> Result<()> {
+        let Some(global) = self.global.as_mut().filter(|_| !self.deferred.is_empty()) else { return Ok(()) };
         let pending: Vec<usize> = self.deferred.values().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
         for (id, error) in global.ready(&pending) {
             let files: Vec<usize> = self.deferred.iter().filter(|(_, needs)| needs.contains(&id)).map(|(&file, _)| file).collect();
@@ -402,6 +610,11 @@ impl Runner<'_> {
                 needs.remove(&id);
                 if needs.is_empty() {
                     self.deferred.remove(&file);
+                    if let Some(suite) = &self.suite {
+                        let cases = suite.cases(file, self.config)?;
+                        self.add_late_tests(file, cases, history)?;
+                        continue;
+                    }
                     self.loading += 1;
                     self.scheduler.enqueue(vec![Unit {
                         file,
@@ -415,6 +628,14 @@ impl Runner<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn add_late_tests(&mut self, file: usize, cases: Vec<TestCase>, history: &History) -> Result<()> {
+        let from = self.tests.len();
+        self.add_tests(file, cases);
+        self.reporter.add(self.tests.len() - from);
+        if self.is_ending() { Ok(()) } else { self.enqueue_tests(from, history) }
     }
 
     fn add_error(&mut self, error: TestError) {
@@ -426,8 +647,11 @@ impl Runner<'_> {
 
     /// Reporters learn about all tests at once, so this waits for files that are loaded later.
     fn announce_tests(&mut self) {
-        if let Some(reporters) = self.reporters.as_mut().filter(|_| self.deferred.is_empty() && self.loading == 0) {
-            reporters.begin(&self.tests, &self.paths, self.config.retries);
+        let ready = self.deferred.is_empty() && self.loading == 0;
+        if let Some(reporters) = self.reporters.as_mut().filter(|reporters| ready && !reporters.begun) {
+            let overview = self.suite.as_ref().filter(|suite| suite.is_described());
+            let overview = overview.map(|suite| suite.overview(self.tests.iter().map(|test| (test.file, test.case.ordinal))));
+            reporters.begin(&self.tests, &self.paths, self.config.retries, overview);
         }
     }
 
@@ -448,7 +672,8 @@ impl Runner<'_> {
             reporters.error(&TestError::new(format!("{failure:#}")));
         }
         self.settle_reporters();
-        let failed = failure.is_some() || !self.errors.is_empty() || self.tests.is_empty() || report::totals(&self.tests).failed > 0;
+        let nothing = self.tests.is_empty() && !self.config.pass_with_no_tests;
+        let failed = failure.is_some() || !self.errors.is_empty() || nothing || report::totals(&self.tests).failed > 0;
         let status = if self.interrupted { "interrupted" } else if failed { "failed" } else { "passed" };
         let started_at = started_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
         let duration = self.started.elapsed().as_millis() as u64;
@@ -518,6 +743,11 @@ impl Runner<'_> {
             Event::Connected { host, epoch, stream } if self.hosts.is_current(host, epoch) => {
                 self.hosts.connected(host, stream);
                 self.scheduler.host_ready(host);
+                if let (RULE_HOST, Some(rule), Some(suite)) = (host, &mut self.rule, &self.suite) {
+                    // A new process knows neither the rule nor the scenarios.
+                    *rule = Rule::default();
+                    self.hosts.send(host, &Command::Support { files: suite.imports() });
+                }
             }
             Event::Gone { host, epoch } if self.hosts.is_current(host, epoch) => {
                 let status = self.hosts.reap(host);
@@ -525,18 +755,25 @@ impl Runner<'_> {
             }
             Event::Message { host, epoch, message } if self.hosts.is_current(host, epoch) => {
                 self.hosts.seen(host);
-                if let Message::Loaded { run: Some(run), file, tests, error } = message {
+                if let Message::Prepared { slot } = message {
+                    self.scheduler.prepared(host, slot);
+                } else if let Message::Decided { allowed, refused, error } = message {
+                    if let Some(error) = error {
+                        self.add_error(error);
+                        bail!("The rule from setParallelCanAssign failed");
+                    }
+                    let Some(rule) = &mut self.rule else { return Ok(()) };
+                    rule.asked = false;
+                    if self.scheduler.decide(&allowed, &refused, Instant::now()) && !std::mem::replace(&mut rule.warned, true) {
+                        self.reporter.notice("The rule from setParallelCanAssign allowed no scenario while none was running. One was started anyway.");
+                    }
+                } else if let Message::Loaded { run: Some(run), file, tests, error } = message {
                     self.scheduler.finish(run);
                     self.loading = self.loading.saturating_sub(1);
                     if let Some(error) = error {
                         self.not_loaded(&[file], error);
                     }
-                    let from = self.tests.len();
-                    self.add_tests(file, tests);
-                    self.reporter.add(self.tests.len() - from);
-                    if !self.interrupted {
-                        self.enqueue_tests(from, history)?;
-                    }
+                    self.add_late_tests(file, tests, history)?;
                 } else {
                     self.message(message);
                 }
@@ -548,11 +785,11 @@ impl Runner<'_> {
 
     fn message(&mut self, message: Message) {
         match message {
-            Message::Started { run, ordinal, worker, started_at } => {
+            Message::Started { run, ordinal, worker, started_at, id } => {
                 let Some(unit) = self.scheduler.unit(run) else { return };
                 let test = self.index[&(unit.file, ordinal)];
                 if let Some(reporters) = &self.reporters {
-                    reporters.started(test, unit.retry, worker, started_at);
+                    reporters.started(test, unit.retry, worker, started_at, id.as_deref());
                 }
             }
             Message::Result { run, ordinal, attempt } => {
@@ -571,6 +808,11 @@ impl Runner<'_> {
                 }
                 self.retry(unit);
             }
+            Message::RunHooks { hooks } => {
+                if let Some(reporters) = &self.reporters {
+                    reporters.run_hooks(&hooks);
+                }
+            }
             Message::Pushback => self.scheduler.pushback(Instant::now()),
             Message::Stray { error } => {
                 self.reporter.notice("An error happened outside of any test");
@@ -578,24 +820,29 @@ impl Runner<'_> {
                 self.add_error(error);
             }
             Message::Bye { stats } => self.stats.add_host(&stats),
-            Message::Hello { .. } | Message::Loaded { .. } | Message::Ping => {}
+            Message::Hello { .. } | Message::Loaded { .. } | Message::Support { .. } | Message::Decided { .. } | Message::Prepared { .. } | Message::Ping => {}
             Message::Finished { .. } | Message::Ready { .. } => {}
         }
     }
 
     fn record(&mut self, file: usize, ordinal: usize, mut attempt: Attempt, retry: u32) {
         let index = self.index[&(file, ordinal)];
+        let retrying = !attempt.ok && !attempt.conclusive && retry < self.retries(index) && !self.is_ending();
         if let Some(reporters) = &self.reporters {
             let shown = if retry == u32::MAX { self.tests[index].attempts.len() as u32 } else { retry };
-            reporters.result(index, shown, &attempt);
+            reporters.result(index, shown, &attempt, retrying);
         }
+        attempt.trace = None;
         // Reporters get the content of attachments. Our own report refers to files.
         for attachment in &mut attempt.attachments {
             if let Some(attachment) = attachment.as_object_mut() {
                 attachment.remove("body");
             }
         }
-        let retrying = !attempt.ok && retry < self.retries(index) && !self.interrupted;
+        if self.config.fail_fast && !attempt.ok && !retrying && !self.stopped {
+            self.stopped = true;
+            self.skip_the_rest();
+        }
         let test = &mut self.tests[index];
         test.attempts.push(attempt);
         let test = &self.tests[index];
@@ -614,10 +861,10 @@ impl Runner<'_> {
             .filter(|&ordinal| {
                 let index = self.index[&(unit.file, ordinal)];
                 unit.retry < self.retries(index)
-                    && self.tests[index].attempts.last().is_some_and(|attempt| !attempt.ok)
+                    && self.tests[index].attempts.last().is_some_and(|attempt| !attempt.ok && !attempt.conclusive)
             })
             .collect();
-        if failed.is_empty() || self.interrupted {
+        if failed.is_empty() || self.is_ending() {
             return;
         }
         if !unit.serial {
@@ -645,7 +892,7 @@ impl Runner<'_> {
         let units = self.scheduler.host_lost(host);
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         let quarantine = units.iter().filter(|(_, unit)| unit.lane == Lane::Shared).count().min(cores);
-        while self.scheduler.hosts_in(Lane::Quarantine) < quarantine && !self.interrupted {
+        while self.scheduler.hosts_in(Lane::Quarantine) < quarantine && !self.is_ending() {
             self.add_single_host(Lane::Quarantine)?;
         }
         self.reporter.notice(&format!("Replacing a Node process: {reason}. {} running test{} will run again alone.", units.len(), if units.len() == 1 { "" } else { "s" }));
@@ -657,7 +904,7 @@ impl Runner<'_> {
                     let message = format!("Its process was lost: {reason}\n{output}");
                     self.loading = self.loading.saturating_sub(1);
                     self.not_loaded(&[unit.file], TestError::new(message));
-                } else if !self.interrupted {
+                } else if !self.is_ending() {
                     unit.lane = Lane::Quarantine;
                     self.scheduler.requeue(unit);
                 }
@@ -685,6 +932,8 @@ impl Runner<'_> {
                     annotations: vec![],
                     attachments: vec![],
                     expected_status: None,
+                    conclusive: true,
+                    trace: None,
                 };
                 self.record(unit.file, suspect, attempt, u32::MAX);
                 unit.tests.retain(|&ordinal| ordinal != suspect && !reported.contains(&ordinal));
@@ -694,7 +943,7 @@ impl Runner<'_> {
             } else if !unit.serial {
                 unit.tests.retain(|ordinal| !reported.contains(ordinal));
             }
-            if !self.interrupted {
+            if !self.is_ending() {
                 if unit.lane == Lane::Shared {
                     unit.lane = Lane::Quarantine;
                 }
@@ -720,17 +969,23 @@ impl Runner<'_> {
         let count = self.interrupts.load(Ordering::SeqCst);
         if count > 0 && !self.interrupted {
             self.interrupted = true;
-            self.scheduler.clear_queue();
-            self.deferred.clear();
-            self.loading = 0;
+            self.skip_the_rest();
             self.reporter.notice("Stopping. Running tests may finish and clean up. Press Ctrl-C again to stop now.");
         }
         if count > 1 {
-            for host in 0..self.hosts.len() {
-                self.hosts.kill(host);
-            }
-            std::process::exit(130);
+            abort();
         }
+    }
+
+    /// Only what runs already may finish.
+    fn is_ending(&self) -> bool {
+        self.interrupted || self.stopped
+    }
+
+    fn skip_the_rest(&mut self) {
+        self.scheduler.clear_queue();
+        self.deferred.clear();
+        self.loading = 0;
     }
 
     /// Lets processes tear down worker fixtures and report what they used.
@@ -740,15 +995,23 @@ impl Runner<'_> {
         for host in 0..self.hosts.len() {
             self.hosts.send(host, &Command::Exit);
         }
-        let deadline = Instant::now() + EXIT_GRACE;
+        let mut deadline = Instant::now() + EXIT_GRACE;
+        let hang = Duration::from_millis(self.config.hang_timeout);
         while !waiting.is_empty() && Instant::now() < deadline && self.interrupts.load(Ordering::SeqCst) < 2 {
+            // Slots that were not needed in the end may still wait for something that they have to give back.
+            if waiting.iter().any(|&host| self.scheduler.is_preparing(host) && self.hosts.silent_for(host) < hang) {
+                deadline = Instant::now() + EXIT_GRACE;
+            }
             match self.events.recv_timeout(TICK) {
                 Ok(Event::Gone { host, epoch }) if self.hosts.is_current(host, epoch) => {
                     waiting.remove(&host);
                 }
                 Ok(Event::Message { host, epoch, message }) if self.hosts.is_current(host, epoch) => {
-                    if matches!(message, Message::Bye { .. }) {
-                        waiting.remove(&host);
+                    self.hosts.seen(host);
+                    match message {
+                        Message::Bye { .. } => _ = waiting.remove(&host),
+                        Message::Prepared { slot } => self.scheduler.prepared(host, slot),
+                        _ => {}
                     }
                     self.message(message);
                 }
@@ -759,6 +1022,11 @@ impl Runner<'_> {
         if !waiting.is_empty() {
             self.reporter.notice(&format!("{} of the Node processes did not finish teardown and had to be stopped", waiting.len()));
         }
+    }
+
+    fn write_json(&self, path: &Path) -> Result<()> {
+        report::write_json(path, &self.names, &self.tests, &report::totals(&self.tests), &self.stats, &self.errors)
+            .with_context(|| format!("Cannot write {}", path.display()))
     }
 
     fn finish(mut self, cli: &Cli, status: Option<&str>) -> Result<i32> {
@@ -772,8 +1040,7 @@ impl Runner<'_> {
         }
         self.reporter.finish(&self.tests, &totals, &self.stats);
         if let Some(path) = &cli.json {
-            report::write_json(path, &self.names, &self.tests, &totals, &self.stats, &self.errors)
-                .with_context(|| format!("Cannot write {}", path.display()))?;
+            self.write_json(path)?;
         }
         if self.interrupted {
             return Ok(130);
@@ -783,7 +1050,7 @@ impl Runner<'_> {
         }
         if self.tests.is_empty() && self.errors.is_empty() {
             println!("No tests matched");
-            return Ok(1);
+            return Ok(i32::from(!self.config.pass_with_no_tests));
         }
         Ok(i32::from(totals.failed > 0 || !self.errors.is_empty()))
     }

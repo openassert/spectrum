@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 
 import { currentScope, currentTest } from './context.ts';
 import type { Config } from './context.ts';
-import { originalPosition } from './errors.ts';
+import { callerFrame, callStack, originalPosition, projectFrames } from './errors.ts';
 import { expect } from './expect.ts';
 import { extendPool } from './fixtures.ts';
 import type { FixtureDefinitions, FixturePool } from './fixtures.ts';
@@ -22,9 +22,15 @@ export interface Modifier { kind: ModifierKind; condition: Callback; description
 /** Fixture definitions of one `test` object, oldest first. */
 type Layers = readonly FixtureDefinitions[];
 
-export interface Place { line: number; column: number }
+export interface Place {
+  path: string;
+  line: number;
+  column: number;
+  /** Where the spec file called the function in another file that declares the test. Only known if lines were asked for. */
+  caller?: Place;
+}
 
-const NOWHERE: Place = { line: 0, column: 0 };
+const NOWHERE: Place = { path: '', line: 0, column: 0 };
 
 export class Suite {
   readonly title: string;
@@ -71,13 +77,16 @@ export class FileSuite extends Suite {
   readonly path: string;
   readonly tests: Test[] = [];
   readonly wantLines: boolean;
+  /** The only lines whose tests should run. */
+  readonly lines?: Config['lines'][string];
   current: Suite = this;
   loaded = false;
 
-  constructor(path: string, wantLines: boolean) {
+  constructor(path: string, wantLines: boolean, lines?: Config['lines'][string]) {
     super('');
     this.path = path;
     this.wantLines = wantLines;
+    this.lines = lines;
   }
 }
 
@@ -95,13 +104,12 @@ function callerPlace(file: FileSuite, below: Function): Place {
   if (!file.wantLines) {
     return NOWHERE;
   }
-  const holder: { stack?: string } = {};
-  const limit = Error.stackTraceLimit;
-  Error.stackTraceLimit = 1;
-  Error.captureStackTrace(holder, below);
-  Error.stackTraceLimit = limit;
-  const match = /(file:\/\/[^\s?()]+)(?:\?[^:\s()]*)?:(\d+):(\d+)/.exec(holder.stack ?? '');
-  return match ? originalPosition(match[1], Number(match[2]), Number(match[3])) ?? NOWHERE : NOWHERE;
+  const frame = callerFrame(below);
+  const place = (frame && originalPosition(frame.url, frame.line, frame.column)) ?? NOWHERE;
+  if (!file.lines || place.path === file.path) {
+    return place;
+  }
+  return { ...place, caller: projectFrames(callStack(below)).find(({ path }) => path === file.path) };
 }
 
 const list = <T>(value: T | T[] | undefined): T[] => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
@@ -286,7 +294,9 @@ export function fixturePool(layers: Layers, suite: Suite, config: Config): Fixtu
 export interface TestDetail {
   id: string;
   column: number;
-  suites: ({ title: string } & Place)[];
+  /** The file that declares the test, if it is not the spec file. */
+  path?: string;
+  suites: { title: string; path?: string; line: number; column: number }[];
   annotations: Annotation[];
   timeout: number;
   expectedStatus: 'passed' | 'failed';
@@ -352,6 +362,7 @@ export const tagsOf = (test: Test): string[] => [
 ];
 
 export function collect(file: FileSuite, relativePath: string, config: Config): CollectedTest[] {
+  const elsewhere = ({ path }: Place) => (path && path !== file.path ? path : undefined);
   const only = file.tests.some(test => test.only || test.suite.chain.some(suite => suite.only));
   const include = config.grep ? new RegExp(config.grep) : undefined;
   const exclude = config.grepInvert ? new RegExp(config.grepInvert) : undefined;
@@ -384,12 +395,18 @@ export function collect(file: FileSuite, relativePath: string, config: Config): 
       detail: {
         id: testId(file, test),
         column: test.place.column,
-        suites: chain.filter(({ title }) => title).map(({ title, place: { line, column } }) => ({ title, line, column })),
+        path: elsewhere(test.place),
+        suites: chain.filter(({ title }) => title).map(({ title, place }) => ({ title, path: elsewhere(place), line: place.line, column: place.column })),
         annotations: annotationsOf(test),
         timeout: timeoutOf(test.suite, config),
         expectedStatus: test.expectFailure ? 'failed' : 'passed'
       }
     };
-    return { collected, text };
-  }).filter(({ text }) => (include?.test(text) ?? true) && !exclude?.test(text)).map(({ collected }) => collected);
+    // The line of a group stands for all tests in it, and so does a line that calls a function with tests.
+    const places = [test, ...chain].flatMap(({ place }) => [place, place.caller ?? []].flat()).filter(({ path }) => path === file.path);
+    const named = !file.lines || places.some(place => file.lines!.some(({ line, column }) => (
+      place.line === line && (column === null || place.column === column)
+    )));
+    return { collected, text, named };
+  }).filter(({ text, named }) => named && (include?.test(text) ?? true) && !exclude?.test(text)).map(({ collected }) => collected);
 }

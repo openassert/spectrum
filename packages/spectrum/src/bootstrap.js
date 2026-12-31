@@ -1,7 +1,6 @@
-// Entry point of every Node process. Serves the modules the Rust side compiled, and gives each
-// slot its own copy of project modules by carrying the slot in the module URL.
+// Entry point of every Node process.
 import { readFileSync } from 'node:fs';
-import { enableCompileCache, registerHooks } from 'node:module';
+import { createRequire, enableCompileCache, registerHooks } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -10,62 +9,82 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 enableCompileCache(process.env.NODE_COMPILE_CACHE || join(dirname(process.env.SPECTRUM_MANIFEST), 'compile-cache'));
 
 const manifest = JSON.parse(readFileSync(process.env.SPECTRUM_MANIFEST, 'utf8'));
+// Formatters extend Cucumber's own classes, so in their process its name leads to the real package.
+const real = process.env.SPECTRUM_ROLE === 'reporters' && manifest.config.cucumber?.format.length > 0 ? '@cucumber/cucumber' : undefined;
 const modules = new Map();
 for (const [path, module] of Object.entries(manifest.modules)) {
-  const imports = new Map(Object.entries(module.imports).map(([name, target]) => [name, pathToFileURL(target).href]));
+  const imports = new Map(Object.entries(module.imports)
+    .filter(([name]) => name !== real)
+    .map(([name, target]) => [name, pathToFileURL(target).href]));
   modules.set(pathToFileURL(path).href, { ...module, path, imports });
 }
 
 // Packages that extend another runner have to work with this one, just like the project's own code.
-const ownNames = new Set(Object.entries(manifest.config.alias).filter(([, target]) => target === '@openassert/spectrum').map(([name]) => name));
-const ownEntry = new URL('./index.js', import.meta.url).href;
+const own = { '@openassert/spectrum': './index.js', '@openassert/spectrum/cucumber': './cucumber.js' };
+const ownEntries = new Map(Object.entries(manifest.config.alias)
+  .filter(([name, target]) => target in own && name !== real)
+  .map(([name, target]) => [name, new URL(own[target], import.meta.url).href]));
 
-const split = url => {
-  const at = url.indexOf('?');
-  return at < 0 ? [url, ''] : [url.slice(0, at), url.slice(at)];
-};
+function required(specifier, from) {
+  try {
+    return pathToFileURL(createRequire(from).resolve(specifier)).href;
+  } catch {
+    return undefined;
+  }
+}
 
-/** A project module imported something by a path the compiler could not know. */
-function computed(resolved, slot) {
-  const [url] = split(resolved.url);
-  const module = modules.get(url);
-  if (module) {
-    return { url: module.shared ? url : url + slot, format: 'module', shortCircuit: true };
+const { FROM, sourceFor } = await import('./modules.js');
+
+/** Only few projects need this, and it would slow down every package. */
+let serving = false;
+function serve() {
+  serving = true;
+  registerHooks({
+    load(url, context, next) {
+      const own = sourceFor(url);
+      return own ? { ...own, shortCircuit: true } : next(url, context);
+    }
+  });
+}
+
+function find(specifier, context, next) {
+  let { parentURL } = context;
+  // The project's own modules are not known to Node, so their imports name where they come from.
+  const fromProject = specifier.startsWith(FROM);
+  if (fromProject) {
+    [specifier, parentURL] = JSON.parse(specifier.slice(FROM.length));
   }
-  if (/^file:.*\.[mc]?tsx?$/.test(url) && !url.includes('/node_modules/')) {
-    throw new Error(`${fileURLToPath(url)} is imported by a computed path, so it was not compiled. `
-      + 'Add a pattern that matches it to "include" in spectrum.config.json.');
+  const url = parentURL === undefined ? undefined : ownEntries.get(specifier);
+  if (url) {
+    return { url, format: 'module', shortCircuit: true };
   }
-  return resolved;
+  // Files that Node loads itself, such as those from packages, still import like the rest of the project.
+  const target = fromProject ? undefined : modules.get(parentURL)?.imports.get(specifier);
+  if (target) {
+    // `require` takes paths, not addresses.
+    return next(context.conditions?.includes('require') ? fileURLToPath(target) : target, context);
+  }
+  try {
+    const found = next(specifier, { ...context, parentURL });
+    // The compiler does not pass on `with { type: 'json' }`, and there is no other way to import such a file.
+    return fromProject && found.url.endsWith('.json') ? { ...found, importAttributes: { ...found.importAttributes, type: 'json' } } : found;
+  } catch (error) {
+    // TypeScript and bundlers also accept what `require` finds, such as a folder with an index file.
+    const found = fromProject ? required(specifier, parentURL) : undefined;
+    if (found === undefined) {
+      throw error;
+    }
+    return next(found, { ...context, parentURL });
+  }
 }
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL === undefined) {
-      return next(specifier, context);
+    const found = find(specifier, context, next);
+    if (!serving && !specifier.startsWith(FROM) && modules.has(found.url.split(/[?#]/)[0])) {
+      serve();
     }
-    const [parent, slot] = split(context.parentURL);
-    const target = modules.get(parent)?.imports.get(specifier);
-    if (target === undefined && ownNames.has(specifier)) {
-      return { url: ownEntry, format: 'module', shortCircuit: true };
-    }
-    if (target === undefined) {
-      const resolved = next(specifier, context);
-      return modules.has(parent) ? computed(resolved, slot) : resolved;
-    }
-    const module = modules.get(target);
-    if (!module) {
-      return next(target, context);
-    }
-    // The slot carries over to imports, so a whole module graph stays within its slot.
-    return { url: module.shared ? target : target + slot, format: 'module', shortCircuit: true };
-  },
-  load(url, context, next) {
-    const module = modules.get(split(url)[0]);
-    if (!module || context.importAttributes?.type === 'json') {
-      return next(url, context);
-    }
-    return { format: 'module', source: module.code, shortCircuit: true };
+    return found;
   }
 });
 

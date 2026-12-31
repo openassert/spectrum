@@ -210,3 +210,17 @@ test('lost processes, broken files and interrupts reach reporters', async t => {
   assert.equal(code, 130);
   assert.deepEqual(logOf(stopped), ['begin a 0', 'end a 0 passed', 'interrupted']);
 });
+
+test('a run that ends early does not wait for reporters that could not be loaded', async t => {
+  const files = { 'a.spec.ts': `import { test } from '@openassert/spectrum';\ntest.only('a', () => {});`, 'broken.ts': `throw new Error('no reporter');` };
+  const { code, output } = await run(project(t, files, { reporter: ['./broken.ts'] }), ['--forbid-only']);
+  assert.equal(code, 2, output);
+  assert.match(output, /`\.only` is not allowed/);
+  assert.match(output, /Reporter \.\/broken\.ts could not be loaded\n\s*no reporter/);
+  const formats = await run(project(t, {
+    'features/a.feature': 'Feature: F\n  Scenario: s\n    Given nothing',
+    'features/steps.ts': `import { Given } from '@cucumber/cucumber';\nGiven('nothing', () => {});\nGiven('a {int', () => {});`
+  }, { cucumber: { format: ['nyan'] } }));
+  assert.equal(formats.code, 2, formats.output);
+  assert.match(formats.output, /a `}` is missing/);
+});

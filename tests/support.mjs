@@ -23,7 +23,8 @@ export function project(t, files, config = {}) {
 
 export async function run(root, args = [], { env = {}, onStart } = {}) {
   const child = spawn(process.execPath, [command, '--root', root, '--json', join(root, 'report.json'), ...args], {
-    env: { ...process.env, CI: '1', NO_COLOR: '1', ...env }
+    // A group of its own, so that a run that hangs can be stopped as a whole.
+    env: { ...process.env, CI: '1', NO_COLOR: '1', ...env }, detached: process.platform !== 'win32'
   });
   let output = '';
   child.stdout.on('data', chunk => output += chunk);
@@ -31,7 +32,7 @@ export async function run(root, args = [], { env = {}, onStart } = {}) {
   onStart?.(child);
   const limit = setTimeout(() => {
     output += `\nStopped after ${RUN_LIMIT}ms`;
-    child.kill('SIGKILL');
+    process.platform === 'win32' ? child.kill('SIGKILL') : process.kill(-child.pid, 'SIGKILL');
   }, RUN_LIMIT);
   const code = await new Promise(resolve => child.on('close', resolve));
   clearTimeout(limit);

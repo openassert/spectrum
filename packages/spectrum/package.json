@@ -6,6 +6,8 @@
   "keywords": [
     "api",
     "api-testing",
+    "bdd",
+    "cucumber",
     "http",
     "integration-testing",
     "playwright",
@@ -32,6 +34,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./cucumber": {
+      "types": "./dist/cucumber.d.ts",
+      "default": "./dist/cucumber.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -46,6 +52,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@cucumber/cucumber-expressions": "^20.3.0",
+    "@cucumber/tag-expressions": "^11.2.0",
     "expect": "^30.5.2",
     "jest-matcher-utils": "^30.5.2"
   },

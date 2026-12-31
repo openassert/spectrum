@@ -65,12 +65,22 @@ Windows (x64), so you do not need Rust.
 ```sh
 spectrum                      # run everything
 spectrum users orders         # only files whose path contains one of these
+spectrum users.spec.ts:42     # only the test, or the tests of the group, in this line
 spectrum --grep @smoke -j 120 # filter by title or tag, 120 tests at once
 spectrum --list               # show what would run
-spectrum --json report.json   # also write a report
+spectrum --fail-fast          # start no more tests after the first failure
+spectrum --shard 1/3          # one of three parts, for several machines
+spectrum --json report.json   # also write a report, or with --list the selection
 ```
 
+Several paths and lines add up. If a path names a file, only that file is meant. If tests are declared by a function in
+another file, the line that calls it selects them.
+
 Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 when interrupted.
+
+After Ctrl-C or a `SIGTERM`, as CI servers send it to cancel a job, running tests may finish and clean up. No new test
+starts, and reporters and the global teardown still run. A second request more than a second later stops everything,
+including programs that the setup, tests or reporters started.
 
 `spectrum.config.json` is optional:
 
@@ -97,16 +107,21 @@ Exit codes: 0 when all tests passed, 1 for failures, 2 for setup errors, 130 whe
 | `grep`, `grepInvert` | | Filter by file, title and tags |
 | `limits` | | Cap how many matching tests run at once |
 | `exclusive` | | Matching tests run alone in a separate process, for CPU-heavy work |
+| `failFast` | `false` | Start no more tests after the first one that failed, also `--fail-fast` |
+| `forbidOnly` | `false` | Fail when a test is marked with `.only`, for CI. Also `--forbid-only` |
 | `backoff` | on for 429 and 503 | Lower the concurrency while the backend is overloaded |
 | `use` | | Fixture options for every test |
 | `preload` | | Modules that every process imports once before its first spec file, for example to load an env file |
 | `globalSetup`, `globalTeardown` | | Files that run before and after all tests, see below |
-| `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)`` |
+| `include` | | Patterns for modules that are only imported by a computed path, such as ``import(`./data/${name}.ts`)``. CommonJS and JSON files do not need it |
 | `reporter` | | Your own reporters, see below |
 | `quiet` | `false` | Leave the results to those reporters, also `--quiet` |
+| `printOutput` | `false` | Print what each test wrote once it ends, also if it passed and with `quiet`. Also `--print-output` |
+| `passWithNoTests` | `false` | Succeed when no test is selected, also `--pass-with-no-tests` |
 | `alias` | | Replace import specifiers, in your code and in packages |
 | `shared` | | Project modules that all slots of a process share |
-| `outputDir` | `test-results` | Attachments of failed tests |
+| `cucumber` | | Run Cucumber features instead of specs, see below |
+| `outputDir` | `test-results` | Attachments of failed tests, also `--output-dir` |
 | `hangTimeout` | 60000 | Replace a Node process that is silent for this long |
 
 ## Global setup
@@ -130,6 +145,7 @@ export default async function setup(config: GlobalConfig) {
 - When the setup fails, no test and no teardown runs, and the exit code is 2.
 - A file without a default function is treated as a plain script. It is finished when it has nothing left to wait for.
 - `--list` does not run the setup.
+- `config.files` has the spec files that were asked for, so the setup can prepare only what they need.
 
 ### Data that takes long to prepare
 
@@ -175,6 +191,79 @@ export default class Slowest implements Reporter {
 - Steps are those from `test.step`. `stdout` holds everything a test printed, to either stream.
 - Playwright's built-in reporters, such as `html`, are not included. Use `--json` for a machine-readable report.
 
+## Cucumber features
+
+With a `cucumber` part in the config, spectrum runs feature files instead of specs. Step definitions stay as they are,
+because imports of `@cucumber/cucumber` lead to spectrum's own implementation of its API.
+
+```json
+{
+  "concurrency": 50,
+  "retries": 1,
+  "cucumber": {
+    "paths": ["features/**/*.feature"],
+    "import": ["features/support/**/*.ts", "features/steps/**/*.ts"],
+    "tags": "not @wip",
+    "retryTagFilter": "@flaky",
+    "worldParameters": { "region": "eu" }
+  }
+}
+```
+
+```sh
+spectrum --tags "@smoke and not @slow"  # instead of the tags from the config
+spectrum features/login.feature:12:30   # the scenarios or examples in these lines
+spectrum --list                         # also names steps without a definition, or with several
+```
+
+`paths`, `import`, `require`, `tags`, `retryTagFilter` and `worldParameters` mean the same as in Cucumber's own
+configuration. Use `require` instead of `import` if your project does so today: packages are then loaded as by `require`,
+and some of them have another build for that. A folder stands for the features or step files in it, also those in TypeScript.
+
+A slot plays the part of one of Cucumber's workers:
+
+- `BeforeAll` and `AfterAll` hooks run once in every slot that is needed, and scenarios only go to slots that are ready. If
+  some wait longer for a browser, the others start with the longest scenarios. A slot keeps its state between scenarios,
+  also after a failure. Each scenario has its own World.
+- Every slot has its own copy of the project's modules, but slots share processes. See
+  [what is not isolated](#what-is-not-isolated).
+- A slot only loads step files that its scenarios need. Files that also define hooks, a World, parameter types or
+  timeouts are always loaded.
+- Steps and hooks that come from a package count for all slots.
+- A step whose parameter type is not defined anywhere is left out, with a warning. Only scenarios that need it fail.
+- `setParallelCanAssign` decides which scenarios run at the same time. If a few scenarios only share an account, `limits`
+  is simpler.
+- `timeout` does not apply. Steps and hooks have their own, 5 seconds unless `setDefaultTimeout` changes it.
+
+For types, keep `@cucumber/cucumber` installed or import from `@openassert/spectrum/cucumber`.
+
+### Formatters
+
+Cucumber's own formatters work, and so do those that others wrote for it, such as Allure's. `format` and `formatOptions`
+are the same as in Cucumber:
+
+```json
+{
+  "cucumber": {
+    "format": ["progress", "html:reports/cucumber.html", ["./reports/slow-steps.ts", "reports/slow.txt"]],
+    "formatOptions": { "theme": { "step": { "keyword": ["bold"] } } }
+  }
+}
+```
+
+- They need `@cucumber/cucumber` 10 or later in your project, because its code runs them.
+- One that writes to the terminal replaces spectrum's own report. `--verbose` shows both, and `printOutput` adds what the
+  scenarios wrote.
+- `formatOptions` can also be the path of a module that exports them, for options that JSON cannot express, such as
+  regular expressions.
+- They run in a process of their own, beside the tests. The messages about a scenario's steps arrive when the scenario
+  ends, with the times at which the steps ran.
+- They learn about features with selected scenarios, not about all others.
+- A `BeforeAll` hook that fails shows up as the first step of the scenarios that needed it.
+- A formatter that fails does not stop the run, but its exit code is then 1.
+
+[Reporters](#reporters) for Playwright and `--json` work with features as well.
+
 ## Choosing the concurrency
 
 More is not always faster, because a busy backend answers more slowly. Try a few values and keep the fastest one. Put all
@@ -183,14 +272,16 @@ tests into one run rather than several: a few long tests keep every separate run
 ## Coming from Playwright
 
 The API follows the parts of `@playwright/test` that API tests use: `test`, `describe`, hooks, `test.extend` with test and
-worker fixtures, `test.use`, `test.step`, `testInfo`, `request`, and `expect` with soft and polled assertions. An alias
-lets existing specs run without edits:
+worker fixtures, `test.use`, `test.step`, `testInfo`, `request` with `storageState`, and `expect` with soft and polled
+assertions. An alias lets existing specs run without edits:
 
 ```json
 { "alias": { "@playwright/test": "@openassert/spectrum" } }
 ```
 
-There are no browser fixtures, projects or traces.
+A few API tests also need a page. For those, `browser`, `context`, `page` and assertions about them come from the Playwright
+that your project has installed. There are no projects or traces, and spectrum is not meant for suites that mostly use
+browsers.
 
 When a redirect leads to another origin, only harmless headers such as `accept` and `content-type` go along. Any other
 header, from `extraHTTPHeaders` or from the call, could be a credential. If the other origin needs them, use
