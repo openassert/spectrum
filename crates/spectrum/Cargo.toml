@@ -3,7 +3,7 @@ name = "spectrum"
 version = "0.0.2"
 edition = "2024"
 publish = false
-description = "Fast, concurrent API test runner with a Rust core and tests in TypeScript"
+description = "Fast, concurrent runner for API and UI tests, with a Rust core and tests in TypeScript"
 license = "MIT"
 repository = "https://github.com/openassert/spectrum"
 

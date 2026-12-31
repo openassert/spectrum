@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Parser, Debug, Default)]
-#[command(name = "spectrum", version, about = "A fast, concurrent API test runner")]
+#[command(name = "spectrum", version, about = "A fast, concurrent runner for API and UI tests")]
 pub struct Cli {
     /// Only run these files, or those whose path contains the text. A line selects what it declares, as in `a.spec.ts:12`
     pub filters: Vec<String>,
